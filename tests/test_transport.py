@@ -146,6 +146,11 @@ class TestParseAddress(unittest.TestCase):
         self.assertEqual(parse_address("abc.onion"), ("abc.onion", 7777))
         self.assertEqual(parse_address("127.0.0.1:9999"), ("127.0.0.1", 9999))
 
+    def test_ipv6(self):
+        self.assertEqual(parse_address("[::1]:7777"), ("::1", 7777))
+        self.assertEqual(parse_address("[::1]"), ("::1", 7777))
+        self.assertEqual(parse_address("::1"), ("::1", 7777))
+
 
 if __name__ == "__main__":
     unittest.main()

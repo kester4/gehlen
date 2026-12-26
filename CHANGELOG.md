@@ -6,6 +6,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Renewal reserve sizing: `pool_layout` now accounts for the 1-byte renewal
+  tag when computing chunk capacity, so renewal no longer exhausts the
+  reserve pool mid-transfer at larger ceremony parameters.
+- Path traversal via peer-supplied `msg_id` / transfer ids in inbox and
+  download writes; file-chunk parsing now validates header, transfer id,
+  index/total bounds, filename length, duplicates and total changes.
+- `default_counter` no longer falls back to a no-op counter when an
+  external counter file fails MAC verification — tampering is refused.
+- `parse_address` handles bracketed and bare IPv6 literals.
+
 ### Added
 
 - POSIX `FileCounter` (XDG data dir, MAC-protected) as the default external

@@ -99,5 +99,25 @@ class TestRenewal(NodeTestCase):
         self.assertIn("after renewal", [r.get("text") for r in bob.list_inbox()])
 
 
+class TestRenewalReserveSizing(NodeTestCase):
+    def test_renewal_at_reserve_threshold(self):
+        # block_size=64, msg_blocks=300: the reserve must hold the
+        # tag-byte-aware chunk count, or renewal exhausts it mid-transfer.
+        alice = self.make_token("Alice")
+        bob = self.make_token("Bob")
+        bob_addr = self.start_node(bob)
+        run_ceremony_pair_in_memory(
+            alice, bob,
+            params=CeremonyParams(block_size=64, msg_blocks=300, renewals=1),
+        )
+        alice.set_peer_address(bob.device_id, bob_addr)
+        renew_with_peer(alice, bob.device_id)
+        send_text_to_peer(alice, bob.device_id, "after reserve-threshold renewal")
+        self.assertIn(
+            "after reserve-threshold renewal",
+            [r.get("text") for r in bob.list_inbox()],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

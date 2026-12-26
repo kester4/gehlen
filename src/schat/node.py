@@ -36,13 +36,26 @@ _FILE_HEADER_LEN = len(FILE_MAGIC) + 16 + 8
 
 
 def _parse_file_chunk(payload: bytes):
-    tid = payload[10:26].decode("ascii")
+    if len(payload) < _FILE_HEADER_LEN:
+        raise ProtocolError("file chunk shorter than header")
+    try:
+        tid = payload[10:26].decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise ProtocolError("file transfer id is not ASCII") from exc
+    if len(tid) != 16 or any(c not in "0123456789abcdef" for c in tid):
+        raise ProtocolError(f"malformed file transfer id {tid!r}")
     index, total = struct.unpack(">II", payload[26:34])
+    if total <= 0 or index >= total:
+        raise ProtocolError(f"file chunk index {index} out of range for total {total}")
     off = 34
     filename = None
     if index == 0:
+        if len(payload) < off + 2:
+            raise ProtocolError("file chunk 0 missing filename length")
         (name_len,) = struct.unpack(">H", payload[off : off + 2])
         off += 2
+        if len(payload) < off + name_len:
+            raise ProtocolError("file chunk 0 filename truncated")
         filename = payload[off : off + name_len].decode("utf-8", "replace")
         off += name_len
     return tid, index, total, filename, payload[off:]
@@ -54,14 +67,23 @@ def _handle_file_chunk(server, token, sender: str, payload: bytes) -> str:
     tid, index, total, filename, data = _parse_file_chunk(payload)
     key = (sender, tid)
     with server.file_lock:
-        state = server.file_transfers.setdefault(
-            key, {"total": total, "filename": "file.bin", "parts": {}}
-        )
+        state = server.file_transfers.get(key)
+        if state is None:
+            state = {"total": total, "filename": "file.bin", "parts": {}}
+            server.file_transfers[key] = state
+        elif state["total"] != total:
+            raise ProtocolError(
+                f"file transfer {tid}: total changed {state['total']} -> {total}"
+            )
+        if index in state["parts"]:
+            raise ProtocolError(f"file transfer {tid}: duplicate chunk {index}")
         if filename:
             state["filename"] = filename
         state["parts"][index] = data
         if len(state["parts"]) < state["total"]:
             return f"file chunk {index + 1}/{state['total']} stored"
+        # Indices are distinct and validated < total, so a full set of
+        # `total` parts necessarily covers every index in range.
         assembled = b"".join(state["parts"][i] for i in range(state["total"]))
         name = state["filename"]
         del server.file_transfers[key]

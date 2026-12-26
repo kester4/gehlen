@@ -250,9 +250,15 @@ def default_counter(device_id: str, mac_key: bytes):
     if sys.platform.startswith("win"):
         try:
             return RegistryCounter(namespace, mac_key)
+        except RollbackDetectedError:
+            raise
         except Exception:
             return NullCounter()
     try:
         return FileCounter(namespace, mac_key)
+    except RollbackDetectedError:
+        # A tampered counter file must refuse the token, not silently
+        # disable the anti-rollback check.
+        raise
     except Exception:
         return NullCounter()
