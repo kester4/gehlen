@@ -141,6 +141,24 @@ def pool_layout(block_size: int, msg_blocks: int, renewals: int = 2) -> dict:
     }
 
 
+def ceremony_plan(block_size: int, messages_per_day: int, days: int, *, safety_factor: float = 1.25, renewals: int = 2) -> dict:
+    """Suggest ceremony parameters for a given traffic forecast.
+
+    ``messages_per_day`` is per direction per peer.  The suggestion is
+    deliberately conservative: ceil to whole renewal cycles and add a
+    safety margin so a small burst does not exhaust the message pool.
+    """
+    if messages_per_day <= 0 or days <= 0:
+        raise ValueError("messages_per_day and days must be positive")
+    needed = math.ceil(messages_per_day * days * safety_factor)
+    return {
+        "block_size": block_size,
+        "msg_blocks": max(1, needed),
+        "renewals": renewals,
+        "layout": pool_layout(block_size, max(1, needed), renewals),
+    }
+
+
 def _fsync_dir(path: Path) -> None:
     try:
         fd = os.open(path, os.O_RDONLY)

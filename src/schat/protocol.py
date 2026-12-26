@@ -32,6 +32,7 @@ ENVELOPE_VERSION = 1
 TYPE_MSG = "msg"
 TYPE_RENEW = "renew"
 TYPE_RENEW_DONE = "renew_done"
+TYPE_REVOKE = "revoke"
 
 
 def _canonical(fields: dict) -> bytes:
