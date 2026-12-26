@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 
 from . import __version__
 from .ceremony import CeremonyParams, TcpChannel, run_ceremony, tcp_listen
@@ -102,7 +103,18 @@ def _cmd_ceremony_host(args) -> int:
 def _cmd_ceremony_guest(args) -> int:
     token = Token(args.dir)
     print(f"connecting to ceremony host {args.host}:{args.port} ...", flush=True)
-    with connect_direct(f"{args.host}:{args.port}", timeout=args.timeout) as conn:
+    # The host may not be listening yet (started second): retry instead of
+    # failing instantly on connection-refused.
+    deadline = time.time() + args.timeout
+    while True:
+        try:
+            conn = connect_direct(f"{args.host}:{args.port}", timeout=5)
+            break
+        except OSError:
+            if time.time() >= deadline:
+                raise
+            time.sleep(0.5)
+    with conn:
         result = run_ceremony(
             TcpChannel(conn),
             token,
