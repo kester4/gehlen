@@ -18,6 +18,7 @@ one-process-per-token assumption.
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import json
 import os
@@ -28,7 +29,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .errors import ProtocolError, SchatError
-from .protocol import TYPE_MSG, TYPE_RENEW, TYPE_REVOKE, decrypt_payload, encrypt_payload
+from .protocol import TYPE_MSG, TYPE_RENEW, decrypt_payload, encrypt_payload
 from .renewal import handle_responder_envelope
 from .transport import connect_peer, recv_json, send_json
 
@@ -43,6 +44,7 @@ TEXT_MAGIC = b"SCHATTEXT1"
 _TEXT_HEADER_LEN = len(TEXT_MAGIC) + 16 + 8
 TTL_MAGIC = b"SCHATTTL1"
 REVOKE_MAGIC = b"SCHATREVOKE1"
+ESCAPE_MAGIC = b"SCHATESCP1"
 
 
 def _validate_tid(tid: str) -> None:
@@ -111,10 +113,18 @@ def _transfer_state_path(token, sender: str, tid: str) -> Path:
 def _load_file_transfer_state(token, sender: str, tid: str) -> dict | None:
     try:
         raw = json.loads(_transfer_state_path(token, sender, tid).read_text("utf-8"))
-    except (OSError, json.JSONDecodeError):
+        total = int(raw["total"])
+        if total <= 0 or not isinstance(raw.get("parts"), dict):
+            return None
+        parts = {}
+        for k, v in raw["parts"].items():
+            idx = int(k)
+            if not (0 <= idx < total):
+                return None
+            parts[idx] = base64.b64decode(v, validate=True)
+        return {"total": total, "filename": str(raw.get("filename", "file.bin")), "sha256": raw.get("sha256"), "parts": parts}
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError, binascii.Error):
         return None
-    parts = {int(k): base64.b64decode(v) for k, v in raw.get("parts", {}).items()}
-    return {"total": int(raw["total"]), "filename": raw.get("filename", "file.bin"), "sha256": raw.get("sha256"), "parts": parts}
 
 
 def _save_file_transfer_state(token, sender: str, tid: str, state: dict) -> None:
@@ -126,7 +136,12 @@ def _save_file_transfer_state(token, sender: str, tid: str, state: dict) -> None
     }
     from .pool import atomic_write_json
 
-    atomic_write_json(_transfer_state_path(token, sender, tid), raw)
+    path = _transfer_state_path(token, sender, tid)
+    atomic_write_json(path, raw)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
 
 
 def _delete_file_transfer_state(token, sender: str, tid: str) -> None:
@@ -169,10 +184,13 @@ def _handle_file_chunk(server, token, sender: str, payload: bytes) -> str:
         assembled = b"".join(state["parts"][i] for i in range(state["total"]))
         name = state["filename"]
         expected = state.get("sha256")
+        if expected and hashlib.sha256(assembled).hexdigest() != expected:
+            # Keep state so the transfer can be inspected/resent; only a
+            # successful digest check clears it.
+            _save_file_transfer_state(token, sender, tid, state)
+            raise ProtocolError(f"file transfer {tid}: assembled file failed SHA-256 check")
         del server.file_transfers[key]
     _delete_file_transfer_state(token, sender, tid)
-    if expected and hashlib.sha256(assembled).hexdigest() != expected:
-        raise ProtocolError(f"file transfer {tid}: assembled file failed SHA-256 check")
     path = token.save_download(sender, f"file-{tid}", name, assembled)
     return f"file received: {path} ({len(assembled)} bytes)"
 
@@ -191,24 +209,76 @@ def _parse_text_chunk(payload: bytes):
     return tid, index, total, payload[34:]
 
 
+def _text_transfer_state_path(token, sender: str, tid: str) -> Path:
+    return token.transfers_dir / f"text_{sender}_{tid}.json"
+
+
+def _load_text_transfer_state(token, sender: str, tid: str) -> dict | None:
+    try:
+        raw = json.loads(_text_transfer_state_path(token, sender, tid).read_text("utf-8"))
+        total = int(raw["total"])
+        if total <= 0 or not isinstance(raw.get("parts"), dict):
+            return None
+        parts = {}
+        for k, v in raw["parts"].items():
+            idx = int(k)
+            if not (0 <= idx < total):
+                return None
+            parts[idx] = base64.b64decode(v, validate=True)
+        return {"total": total, "parts": parts}
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError, binascii.Error):
+        return None
+
+
+def _save_text_transfer_state(token, sender: str, tid: str, state: dict) -> None:
+    from .pool import atomic_write_json
+
+    path = _text_transfer_state_path(token, sender, tid)
+    atomic_write_json(path, {"total": state["total"], "parts": {str(k): base64.b64encode(v).decode("ascii") for k, v in state["parts"].items()}})
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _delete_text_transfer_state(token, sender: str, tid: str) -> None:
+    try:
+        _text_transfer_state_path(token, sender, tid).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def _handle_text_chunk(server, token, sender: str, payload: bytes) -> str:
     tid, index, total, data = _parse_text_chunk(payload)
     key = (sender, tid)
+    text_transfers = getattr(server, "text_transfers", None)
+    if text_transfers is None:
+        text_transfers = server.text_transfers = {}
     with server.file_lock:
-        state = server.text_transfers.get(key)
+        state = text_transfers.get(key)
+        if state is None:
+            state = _load_text_transfer_state(token, sender, tid)
         if state is None:
             state = {"total": total, "parts": {}}
-            server.text_transfers[key] = state
         elif state["total"] != total:
+            text_transfers.pop(key, None)
+            _delete_text_transfer_state(token, sender, tid)
             raise ProtocolError(f"text transfer {tid}: total changed {state['total']} -> {total}")
         if index in state["parts"]:
+            text_transfers.pop(key, None)
+            _delete_text_transfer_state(token, sender, tid)
             raise ProtocolError(f"text transfer {tid}: duplicate chunk {index}")
         state["parts"][index] = data
+        text_transfers[key] = state
         if len(state["parts"]) < state["total"]:
+            _save_text_transfer_state(token, sender, tid, state)
             return f"text chunk {index + 1}/{state['total']} stored"
         assembled = b"".join(state["parts"][i] for i in range(state["total"]))
-        del server.text_transfers[key]
+        del text_transfers[key]
+    _delete_text_transfer_state(token, sender, tid)
     assembled, expires_at = _strip_ttl(assembled)
+    if assembled.startswith(ESCAPE_MAGIC):
+        assembled = assembled[len(ESCAPE_MAGIC) :]
     token.save_inbox_message(sender, f"text-{tid}", assembled, expires_at=expires_at)
     return f"text message received ({len(assembled)} bytes)"
 
@@ -216,7 +286,13 @@ def _handle_text_chunk(server, token, sender: str, payload: bytes) -> str:
 def _strip_ttl(payload: bytes) -> tuple[bytes, str | None]:
     if payload.startswith(TTL_MAGIC) and len(payload) >= len(TTL_MAGIC) + 8:
         (expires_unix,) = struct.unpack(">Q", payload[len(TTL_MAGIC) : len(TTL_MAGIC) + 8])
-        return payload[len(TTL_MAGIC) + 8 :], datetime.fromtimestamp(expires_unix, tz=timezone.utc).isoformat()
+        if expires_unix > 253402300799:  # 9999-12-31
+            raise ProtocolError("TTL expiry out of range")
+        try:
+            expires = datetime.fromtimestamp(expires_unix, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError) as exc:
+            raise ProtocolError("TTL expiry out of range") from exc
+        return payload[len(TTL_MAGIC) + 8 :], expires.isoformat()
     return payload, None
 
 
@@ -229,9 +305,10 @@ def _is_revoke_payload(payload: bytes) -> bool:
     if not payload.startswith(REVOKE_MAGIC):
         return False
     try:
-        return json.loads(payload[len(REVOKE_MAGIC) :]).get("action") == "revoke"
+        parsed = json.loads(payload[len(REVOKE_MAGIC) :])
     except (json.JSONDecodeError, UnicodeDecodeError):
         return False
+    return isinstance(parsed, dict) and parsed.get("action") == "revoke"
 
 
 class _Handler(socketserver.BaseRequestHandler):
@@ -243,7 +320,7 @@ class _Handler(socketserver.BaseRequestHandler):
                 envelope = recv_json(self.request)
             except (ConnectionError, OSError, ValueError):
                 return
-            if envelope is None:
+            if envelope is None or not isinstance(envelope, dict):
                 return
             if envelope.get("type") == "ping":
                 send_json(self.request, {"pong": True, "device_id": token.device_id})
@@ -252,7 +329,11 @@ class _Handler(socketserver.BaseRequestHandler):
                 env_type = envelope.get("type")
                 if env_type == TYPE_MSG:
                     sender, payload = decrypt_payload(token, envelope)
-                    if payload.startswith(FILE_MAGIC) or payload.startswith(FILE_MAGIC_V2):
+                    if payload.startswith(ESCAPE_MAGIC):
+                        payload = payload[len(ESCAPE_MAGIC) :]
+                        path = token.save_inbox_message(sender, envelope["msg_id"], payload)
+                        print(f"[schat] message from {sender[:8]}... -> {path.name}", flush=True)
+                    elif payload.startswith(FILE_MAGIC) or payload.startswith(FILE_MAGIC_V2):
                         info = _handle_file_chunk(self.server, token, sender, payload)
                         print(f"[schat] {info}", flush=True)
                     elif payload.startswith(TEXT_MAGIC):
@@ -263,6 +344,8 @@ class _Handler(socketserver.BaseRequestHandler):
                         print(f"[schat] peer {sender[:8]}... revoked by request", flush=True)
                     else:
                         payload, expires_at = _strip_ttl(payload)
+                        if payload.startswith(ESCAPE_MAGIC):
+                            payload = payload[len(ESCAPE_MAGIC) :]
                         path = token.save_inbox_message(sender, envelope["msg_id"], payload, expires_at=expires_at)
                         try:
                             text = payload.decode("utf-8")
@@ -356,22 +439,25 @@ def send_envelope(token, peer_id: str, envelope: dict, *, address: str | None = 
         sock.close()
 
 
-def send_payload_to_peer(token, peer_id: str, payload: bytes, *, address: str | None = None, socks: str | None = None, progress=None) -> list[str]:
-    """Send an arbitrary payload, chunking it across pool segments if needed.
+def _call_progress(progress, done: int, total: int) -> None:
+    if progress is not None:
+        try:
+            progress(done, total)
+        except Exception:
+            pass
 
-    Returns the list of envelope msg_ids (one for a short payload).
-    """
+
+def _send_payload_to_peer_impl(token, peer_id: str, payload: bytes, *, address: str | None = None, socks: str | None = None, progress=None) -> tuple[list[str], str | None]:
     entry = token.peers[peer_id]
     pool = token.find_pool(entry["out_msg_pool_id"])
     capacity = pool.block_size - 4 - _TEXT_HEADER_LEN
-    if capacity <= 0:
-        raise SchatError("block size too small for chunked payloads")
     if len(payload) <= pool.block_size - 4:
         envelope = encrypt_payload(token, peer_id, payload, kind="msg", env_type=TYPE_MSG)
         send_envelope(token, peer_id, envelope, address=address, socks=socks)
-        if progress is not None:
-            progress(1, 1)
-        return [envelope["msg_id"]]
+        _call_progress(progress, 1, 1)
+        return [envelope["msg_id"]], None
+    if capacity <= 0:
+        raise SchatError("block size too small for chunked payloads")
     chunks = [payload[i : i + capacity] for i in range(0, len(payload), capacity)] or [b""]
     transfer_id = os.urandom(8).hex()
     msg_ids: list[str] = []
@@ -380,18 +466,29 @@ def send_payload_to_peer(token, peer_id: str, payload: bytes, *, address: str | 
         envelope = encrypt_payload(token, peer_id, header + chunk, kind="msg", env_type=TYPE_MSG)
         send_envelope(token, peer_id, envelope, address=address, socks=socks)
         msg_ids.append(envelope["msg_id"])
-        if progress is not None:
-            progress(index + 1, len(chunks))
-    return msg_ids
+        _call_progress(progress, index + 1, len(chunks))
+    return msg_ids, transfer_id
+
+
+def send_payload_to_peer(token, peer_id: str, payload: bytes, *, address: str | None = None, socks: str | None = None, progress=None) -> list[str]:
+    """Send an arbitrary payload, chunking it across pool segments if needed.
+
+    Returns the list of envelope msg_ids (one for a short payload).
+    """
+    return _send_payload_to_peer_impl(token, peer_id, payload, address=address, socks=socks, progress=progress)[0]
 
 
 def send_text_to_peer(token, peer_id: str, text: str, *, address: str | None = None, socks: str | None = None, ttl_seconds: float | None = None, progress=None) -> str:
     """Encrypt ``text`` under the pairwise pool for ``peer_id`` and deliver
-    it to that peer's node.  Returns the first envelope msg_id."""
+    it to that peer's node.  Returns the envelope msg_id, or ``text-<tid>``
+    for chunked payloads (matching the receiver's inbox record)."""
     payload = text.encode("utf-8")
+    if payload.startswith((FILE_MAGIC, FILE_MAGIC_V2, TEXT_MAGIC, TTL_MAGIC, REVOKE_MAGIC, ESCAPE_MAGIC)):
+        payload = ESCAPE_MAGIC + payload
     if ttl_seconds is not None:
         payload = _encode_ttl_payload(payload, ttl_seconds)
-    return send_payload_to_peer(token, peer_id, payload, address=address, socks=socks, progress=progress)[0]
+    msg_ids, transfer_id = _send_payload_to_peer_impl(token, peer_id, payload, address=address, socks=socks, progress=progress)
+    return f"text-{transfer_id}" if transfer_id else msg_ids[0]
 
 
 def send_long_text_to_peer(token, peer_id: str, text: str, *, address: str | None = None, socks: str | None = None, progress=None) -> list[str]:
@@ -414,7 +511,7 @@ def ping_peer(token, peer_id: str, *, address: str | None = None, socks: str | N
     try:
         send_json(sock, {"type": "ping"})
         response = recv_json(sock)
-        if not response or not response.get("pong"):
+        if not response or not response.get("pong") or response.get("device_id") != peer_id:
             raise SchatError(f"peer {peer_id} did not respond to ping")
         return response
     finally:
@@ -433,14 +530,17 @@ def send_file_to_peer(token, peer_id: str, path: str | Path, *, address: str | N
     data = path.read_bytes()
     entry = token.peers[peer_id]
     pool = token.find_pool(entry["out_msg_pool_id"])
-    name_bytes = os.path.basename(str(path)).encode("utf-8")[:200] or b"file.bin"
+    name_str = os.path.basename(str(path)) or "file.bin"
+    name_bytes = name_str.encode("utf-8")
+    if len(name_bytes) > 200:
+        name_bytes = name_bytes[:200].decode("utf-8", "ignore").encode("utf-8")
     sha256 = hashlib.sha256(data).digest()
     # V2 carries a whole-file digest; very small blocks cannot afford the
     # extra 32 bytes, so fall back to V1 (no digest) instead of refusing.
     use_v2 = pool.block_size - 4 - _FILE_V2_HEADER_LEN - 2 - len(name_bytes) > 0
     capacity = pool.block_size - 4 - (_FILE_V2_HEADER_LEN if use_v2 else _FILE_HEADER_LEN)
     first_capacity = capacity - 2 - len(name_bytes)
-    if first_capacity <= 0:
+    if first_capacity < 0:
         raise SchatError("block size too small to transfer files (need larger ceremony blocks)")
     chunks: list[bytes] = []
     if not data:
@@ -465,8 +565,7 @@ def send_file_to_peer(token, peer_id: str, path: str | Path, *, address: str | N
         )
         send_envelope(token, peer_id, envelope, address=address, socks=socks)
         msg_ids.append(envelope["msg_id"])
-        if progress is not None:
-            progress(index + 1, total)
+        _call_progress(progress, index + 1, total)
     return {"transfer_id": transfer_id, "msg_ids": msg_ids, "chunks": total, "sha256": sha256.hex() if use_v2 else None}
 
 

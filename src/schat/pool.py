@@ -145,11 +145,15 @@ def ceremony_plan(block_size: int, messages_per_day: int, days: int, *, safety_f
     """Suggest ceremony parameters for a given traffic forecast.
 
     ``messages_per_day`` is per direction per peer.  The suggestion is
-    deliberately conservative: ceil to whole renewal cycles and add a
-    safety margin so a small burst does not exhaust the message pool.
+    deliberately conservative: add a safety margin so a small burst does
+    not exhaust the message pool.
     """
     if messages_per_day <= 0 or days <= 0:
         raise ValueError("messages_per_day and days must be positive")
+    if safety_factor <= 0:
+        raise ValueError("safety_factor must be positive")
+    if renewals < 0:
+        raise ValueError("renewals must be non-negative")
     needed = math.ceil(messages_per_day * days * safety_factor)
     return {
         "block_size": block_size,

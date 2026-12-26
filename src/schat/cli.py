@@ -224,17 +224,24 @@ def _cmd_send_file(args) -> int:
         path=str(args.path),
     )
     print(f"file sent to {entry.get('name')} ({result['chunks']} chunks, transfer={result['transfer_id']})")
+    if result.get("sha256") is None:
+        print("warning: V1 file format used (block too small for SHA-256 digest)")
     return 0
 
 
 def _cmd_group_send(args) -> int:
     token = Token(args.dir)
     text = _message_text(args)
+    targets = [e["peer_id"] for e in (token.group_members(args.group) if args.group else token.group_peers())]
     results = send_group_text(token, text, socks=args.socks, group=args.group, ttl_seconds=args.ttl)
     names = {pid: token.peers[pid].get("name", pid[:8]) for pid in results}
     for peer_id, msg_id in results.items():
         token.save_sent_message(peer_id, msg_id, text.encode("utf-8"), ttl_seconds=args.ttl)
         print(f"sent to {names[peer_id]} (msg_id={msg_id})")
+    for peer_id in targets:
+        if peer_id not in results:
+            enqueue_text(token, peer_id, text, ttl_seconds=args.ttl)
+            print(f"queued for {token.peers[peer_id].get('name', peer_id[:8])}")
     return 0
 
 
@@ -263,7 +270,8 @@ def _cmd_renew(args) -> int:
 
 def _cmd_budget(args) -> int:
     token = Token(args.dir)
-    print(json.dumps(token.pool_budget(args.peer), indent=2, ensure_ascii=False))
+    peer_id = token.get_peer(args.peer)["peer_id"] if args.peer else None
+    print(json.dumps(token.pool_budget(peer_id), indent=2, ensure_ascii=False))
     return 0
 
 
@@ -310,6 +318,8 @@ def _cmd_outbox(args) -> int:
             print(f"{item['id']} {item['status']} msg_id={item.get('msg_id')} error={item.get('error')}")
         return 0 if all(i["status"] == "acked" for i in results.values()) else 1
     if args.action == "delete":
+        if not args.item_id:
+            raise SchatError("--item-id is required for outbox delete")
         print(f"deleted={delete_outbox_item(token, args.item_id)}")
         return 0
     raise SchatError(f"unknown outbox action {args.action}")
@@ -322,23 +332,28 @@ def _cmd_groups(args) -> int:
             print(f"{group['name']}: {len(group['peer_ids'])} member(s)")
         return 0
     if args.action == "create":
+        if not args.name:
+            raise SchatError("--name is required for groups create")
         peer_ids = []
         for selector in args.peers:
             peer_ids.append(token.get_peer(selector)["peer_id"])
         group = token.create_group(args.name, peer_ids)
         print(f"created group {group['name']} with {len(group['peer_ids'])} member(s)")
         return 0
-    if args.action == "add":
+    if args.action in ("add", "remove"):
+        if not args.name or not args.peer:
+            raise SchatError("--name and --peer are required")
         entry = token.get_peer(args.peer)
-        token.add_peer_to_group(args.name, entry["peer_id"])
-        print(f"added {entry.get('name')} to {args.name}")
-        return 0
-    if args.action == "remove":
-        entry = token.get_peer(args.peer)
-        token.remove_peer_from_group(args.name, entry["peer_id"])
-        print(f"removed {entry.get('name')} from {args.name}")
+        if args.action == "add":
+            token.add_peer_to_group(args.name, entry["peer_id"])
+            print(f"added {entry.get('name')} to {args.name}")
+        else:
+            token.remove_peer_from_group(args.name, entry["peer_id"])
+            print(f"removed {entry.get('name')} from {args.name}")
         return 0
     if args.action == "delete":
+        if not args.name:
+            raise SchatError("--name is required for groups delete")
         token.delete_group(args.name)
         print(f"deleted group {args.name}")
         return 0
@@ -352,6 +367,8 @@ def _cmd_devices(args) -> int:
             print(f"{device['alias']}: {device['device_id']}")
         return 0
     if args.action == "register":
+        if not args.alias or not args.device_id:
+            raise SchatError("--alias and --device-id are required for devices register")
         token.register_device(args.alias, args.device_id)
         print(f"registered {args.alias} -> {args.device_id}")
         return 0
@@ -362,17 +379,25 @@ def _cmd_history(args) -> int:
     token = Token(args.dir)
     peer_id = token.get_peer(args.peer)["peer_id"] if args.peer else None
     if args.action == "search":
+        if not args.query:
+            raise SchatError("--query is required for history search")
         for item in token.search_history(args.query, peer_id):
             print(f"[{item['ts']}] {item['direction']} {item['peer_id'][:8]} {item['text']}")
         return 0
     if args.action == "pin":
+        if not args.msg_id:
+            raise SchatError("--msg-id is required for history pin")
         token.set_message_meta(args.msg_id, pinned=not args.unpin)
         print(f"pinned={not args.unpin} msg_id={args.msg_id}")
         return 0
     if args.action == "delete":
+        if not args.msg_id:
+            raise SchatError("--msg-id is required for history delete")
         print(f"deleted={token.delete_message(args.msg_id)}")
         return 0
     if args.action == "ttl":
+        if not args.msg_id or args.seconds is None:
+            raise SchatError("--msg-id and --seconds are required for history ttl")
         token.set_message_meta(args.msg_id, ttl_seconds=args.seconds)
         print(f"ttl set for {args.msg_id}: {args.seconds}s (local copy only)")
         return 0
@@ -383,6 +408,8 @@ def _cmd_history(args) -> int:
         print(json.dumps(token.unread_counts(), indent=2))
         return 0
     if args.action == "mark-read":
+        if not args.peer:
+            raise SchatError("--peer is required for history mark-read")
         token.mark_peer_read(peer_id)
         print(f"marked {args.peer} as read")
         return 0
@@ -577,6 +604,9 @@ def main(argv: list[str] | None = None) -> int:
         return int(args.func(args))
     except SchatError as exc:
         print(f"schat: error: {exc}", file=sys.stderr)
+        return 1
+    except ValueError as exc:
+        print(f"schat: invalid argument: {exc}", file=sys.stderr)
         return 1
     except (ConnectionError, OSError) as exc:
         print(f"schat: transport error: {exc}", file=sys.stderr)

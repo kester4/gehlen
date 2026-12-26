@@ -14,9 +14,10 @@ accepts any counter object with ``get``/``advance``/``close``.
 from __future__ import annotations
 
 import shutil
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 
+@runtime_checkable
 class HardwareCounter(Protocol):
     """Monotonic counter backed by a secure element."""
 

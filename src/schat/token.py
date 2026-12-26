@@ -79,7 +79,7 @@ def _iso_now() -> str:
 
 
 def _parse_iso(value: str | None) -> datetime | None:
-    if not value:
+    if not isinstance(value, str) or not value:
         return None
     try:
         parsed = datetime.fromisoformat(value)
@@ -282,18 +282,23 @@ class Token:
         return self.root / "devices.json"
 
     def _load_devices(self) -> dict:
-        try:
-            return json.loads(self._devices_path().read_text("utf-8"))
-        except (OSError, json.JSONDecodeError):
+        path = self._devices_path()
+        if not path.exists():
             return {}
+        try:
+            return json.loads(path.read_text("utf-8"))
+        except json.JSONDecodeError as exc:
+            raise SchatError(f"corrupt device registry {path}: {exc}") from exc
 
     def register_device(self, alias: str, device_id: str) -> dict:
-        alias = alias.strip()
-        if not alias:
+        if not isinstance(alias, str) or not alias.strip():
             raise SchatError("device alias must not be empty")
+        if not isinstance(device_id, str) or len(device_id) != 32 or any(c not in "0123456789abcdefABCDEF" for c in device_id):
+            raise SchatError("device_id must be 32 hexadecimal characters")
+        alias = alias.strip()
         with self._lock:
             devices = self._load_devices()
-            devices[alias] = device_id
+            devices[alias] = device_id.lower()
             atomic_write_json(self._devices_path(), devices)
             return devices
 
@@ -330,21 +335,25 @@ class Token:
             return {}
         try:
             return json.loads(path.read_text("utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return {}
+        except json.JSONDecodeError as exc:
+            raise SchatError(f"corrupt groups file {path}: {exc}") from exc
 
     def _save_groups(self, groups: dict) -> None:
         atomic_write_json(self._groups_path(), groups)
 
     def create_group(self, name: str, peer_ids: list[str] | tuple[str, ...] = ()) -> dict:
-        name = name.strip()
-        if not name:
+        if not isinstance(name, str) or not name.strip():
             raise SchatError("group name must not be empty")
+        name = name.strip()
         with self._lock:
             groups = self._load_groups()
+            if name in groups:
+                raise SchatError(f"group {name!r} already exists")
             members = []
             for peer_id in peer_ids:
-                if peer_id in self.peers and peer_id not in members:
+                if peer_id not in self.peers:
+                    raise PeerNotFoundError(f"peer not found: {peer_id!r}")
+                if peer_id not in members:
                     members.append(peer_id)
             groups[name] = {"name": name, "peer_ids": members}
             self._save_groups(groups)
@@ -368,8 +377,9 @@ class Token:
                 raise SchatError(f"unknown group {name!r}")
             if peer_id not in self.peers:
                 raise PeerNotFoundError(f"peer not found: {peer_id!r}")
-            if peer_id not in groups[name]["peer_ids"]:
-                groups[name]["peer_ids"].append(peer_id)
+            members = groups[name].setdefault("peer_ids", [])
+            if peer_id not in members:
+                members.append(peer_id)
             self._save_groups(groups)
             return groups[name]
 
@@ -378,7 +388,7 @@ class Token:
             groups = self._load_groups()
             if name not in groups:
                 raise SchatError(f"unknown group {name!r}")
-            groups[name]["peer_ids"] = [p for p in groups[name]["peer_ids"] if p != peer_id]
+            groups[name]["peer_ids"] = [p for p in groups[name].get("peer_ids", []) if p != peer_id]
             self._save_groups(groups)
             return groups[name]
 
@@ -405,7 +415,7 @@ class Token:
                         if pool is None:
                             continue
                         remaining = pool.remaining_blocks
-                        threshold = max(5, int(0.1 * pool.total_blocks))
+                        threshold = max(1, int(0.1 * pool.total_blocks))
                         item = {
                             "pool_id": pool_id,
                             "direction": direction,
@@ -424,7 +434,7 @@ class Token:
                     "name": entry.get("name"),
                     "pools": pools,
                     "warnings": warnings,
-                    "needs_renewal": any("out_msg" in w or "in_msg" in w for w in warnings),
+                    "needs_renewal": bool(warnings),
                 }
             return result
 
@@ -586,12 +596,17 @@ class Token:
             return path
 
     def list_inbox(self) -> list[dict]:
+        now = datetime.now(timezone.utc)
         records = []
         for path in sorted(self.inbox_dir.glob("*.json")):
             try:
-                records.append(json.loads(path.read_text("utf-8")))
+                record = json.loads(path.read_text("utf-8"))
             except (OSError, json.JSONDecodeError):
                 continue
+            expires = self._effective_expiry(record, self._load_meta(path.stem))
+            if expires and expires <= now:
+                continue
+            records.append(record)
         records.sort(key=lambda r: r.get("received_at", ""))
         return records
 
@@ -674,6 +689,31 @@ class Token:
     def _save_meta(self, msg_id: str, meta: dict) -> None:
         atomic_write_json(self._meta_path(msg_id), meta)
 
+    def _record_exists(self, msg_id: str) -> bool:
+        return (self.inbox_dir / f"{msg_id}.json").exists() or (self.sent_dir / f"{msg_id}.json").exists()
+
+    @staticmethod
+    def _effective_expiry(record: dict, meta: dict) -> datetime | None:
+        candidates = [_parse_iso(record.get("expires_at")), _parse_iso(meta.get("expires_at"))]
+        candidates = [c for c in candidates if c is not None]
+        return min(candidates) if candidates else None
+
+    def _is_download_path(self, value: str | None) -> bool:
+        if not value:
+            return False
+        try:
+            path = Path(value).resolve()
+            return path.is_relative_to(self.downloads_dir.resolve())
+        except (OSError, ValueError):
+            return False
+
+    def _delete_download_file(self, record: dict) -> None:
+        if record.get("kind") == "file" and self._is_download_path(record.get("path")):
+            try:
+                Path(record["path"]).unlink(missing_ok=True)
+            except OSError:
+                pass
+
     def set_message_meta(
         self,
         msg_id: str,
@@ -683,6 +723,8 @@ class Token:
         expires_at: str | None = None,
     ) -> dict:
         with self._lock:
+            if not self._record_exists(msg_id):
+                raise SchatError(f"unknown message {msg_id!r}")
             meta = self._load_meta(msg_id)
             if pinned is not None:
                 meta["pinned"] = bool(pinned)
@@ -705,11 +747,11 @@ class Token:
                         record = json.loads(path.read_text("utf-8"))
                     except (OSError, json.JSONDecodeError):
                         record = {}
-                    if record.get("kind") == "file" and record.get("path"):
-                        try:
-                            Path(record["path"]).unlink(missing_ok=True)
-                        except OSError:
-                            pass
+                    # Only received downloads live in downloads/.  A sent-file
+                    # record's path is the user's original source file and
+                    # must never be deleted here.
+                    if directory == self.inbox_dir:
+                        self._delete_download_file(record)
                     path.unlink(missing_ok=True)
                     removed = True
             try:
@@ -728,13 +770,10 @@ class Token:
                         record = json.loads(path.read_text("utf-8"))
                     except (OSError, json.JSONDecodeError):
                         continue
-                    expires = _parse_iso(record.get("expires_at"))
+                    expires = self._effective_expiry(record, self._load_meta(path.stem))
                     if expires and expires <= now:
-                        if record.get("kind") == "file" and record.get("path"):
-                            try:
-                                Path(record["path"]).unlink(missing_ok=True)
-                            except OSError:
-                                pass
+                        if directory == self.inbox_dir:
+                            self._delete_download_file(record)
                         path.unlink(missing_ok=True)
                         removed.append(path.stem)
             for msg_id in removed:
@@ -745,6 +784,8 @@ class Token:
         return removed
 
     def search_history(self, query: str, peer_id: str | None = None) -> list[dict]:
+        if not isinstance(query, str) or not query.strip():
+            raise SchatError("search query must not be empty")
         needle = query.casefold()
         return [
             item
@@ -758,10 +799,13 @@ class Token:
         return self.root / "read_state.json"
 
     def _load_read_state(self) -> dict:
-        try:
-            return json.loads(self._read_state_path().read_text("utf-8"))
-        except (OSError, json.JSONDecodeError):
+        path = self._read_state_path()
+        if not path.exists():
             return {}
+        try:
+            return json.loads(path.read_text("utf-8"))
+        except json.JSONDecodeError as exc:
+            raise SchatError(f"corrupt read state {path}: {exc}") from exc
 
     def mark_peer_read(self, peer_id: str) -> None:
         with self._lock:
@@ -793,7 +837,7 @@ class Token:
         def normalize(record: dict, direction: str, peer: str, ts: str) -> dict | None:
             msg_id = record.get("msg_id", "")
             meta = self._load_meta(msg_id) if msg_id else {}
-            expires = _parse_iso(record.get("expires_at") or meta.get("expires_at"))
+            expires = self._effective_expiry(record, meta)
             if expires and expires <= now:
                 return None
             return {
@@ -806,7 +850,7 @@ class Token:
                 "path": record.get("path"),
                 "filename": record.get("filename"),
                 "pinned": bool(meta.get("pinned", False)),
-                "expires_at": record.get("expires_at") or meta.get("expires_at"),
+                "expires_at": expires.isoformat() if expires else None,
             }
 
         items: list[dict] = []

@@ -1,8 +1,8 @@
 # Pool state machine model
 
 This document records the invariants that the pool consumption state machine
-must preserve.  They are exercised by `tests/test_features.py::PoolStateMachineTest`
-and by the existing `tests/test_pool.py` suite.
+must preserve.  They are exercised by `tests/test_features.py::PoolStateMachineTest`,
+`tests/test_pool.py`, and `tests/test_protocol.py` (MAC-failure no-burn).
 
 ## State
 
