@@ -118,7 +118,13 @@ def pool_layout(block_size: int, msg_blocks: int, renewals: int = 2) -> dict:
         raise ValueError("msg_blocks must be positive, renewals non-negative")
     stride = stride_for(block_size)
     msg_len = msg_blocks * stride
-    capacity = block_size - LEN_PREFIX_SIZE
+    # Renewal contributions ride in envelopes whose payload is
+    # ``tag(1) || chunk`` (see renewal._chunk_envelopes), so a chunk
+    # carries ``block_size - LEN_PREFIX_SIZE - 1`` bytes, not
+    # ``block_size - LEN_PREFIX_SIZE``.  Sizing the reserve with the
+    # larger figure under-provisions it and renewal exhausts the
+    # reserve pool mid-transfer.
+    capacity = block_size - LEN_PREFIX_SIZE - 1
     transfer_len = 2 * msg_len
     per_renewal_blocks = math.ceil(transfer_len / capacity) + 16  # + hello/done slack
     renew_blocks = per_renewal_blocks * renewals

@@ -70,9 +70,26 @@ def recv_json(sock: socket.socket) -> dict | None:
 
 
 def parse_address(address: str, default_port: int = 7777) -> tuple[str, int]:
-    host, sep, port = address.rpartition(":")
+    address = address.strip()
+    if address.startswith("["):
+        # Bracketed IPv6 literal: "[::1]" or "[::1]:7777".
+        end = address.find("]")
+        if end == -1:
+            raise ValueError(f"unterminated IPv6 literal in address {address!r}")
+        rest = address[end + 1 :]
+        if not rest:
+            return address[1:end], default_port
+        if not rest.startswith(":") or not rest[1:]:
+            raise ValueError(f"malformed port in address {address!r}")
+        return address[1:end], int(rest[1:])
+    if address.count(":") > 1:
+        # Bare IPv6 literal without a port, e.g. "::1".
+        return address, default_port
+    host, sep, port = address.partition(":")
     if not sep:
         return address, default_port
+    if not host or not port:
+        raise ValueError(f"malformed address {address!r}")
     return host, int(port)
 
 

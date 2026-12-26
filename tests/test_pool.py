@@ -1,3 +1,4 @@
+import math
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,6 +16,19 @@ class TestPoolLayout(unittest.TestCase):
         self.assertEqual(layout["msg_len"], 4 * STRIDE)
         self.assertEqual(layout["transfer_len"], 2 * layout["msg_len"])
         self.assertGreater(layout["renew_len"], layout["transfer_len"])
+
+    def test_renewal_reserve_covers_chunk_capacity(self):
+        # Renewal data chunks carry block_size - 4 (length prefix) - 1
+        # (tag byte) bytes (renewal._chunk_envelopes).  The reserve must
+        # hold those chunks plus hello/ack slack, or renewal exhausts
+        # the reserve pool mid-transfer (reproduced at 64/300).
+        for block_size, msg_blocks in [(64, 300), (64, 1000), (128, 1000), (4096, 128)]:
+            layout = pool_layout(block_size, msg_blocks=msg_blocks, renewals=1)
+            needed = math.ceil(layout["transfer_len"] / (block_size - 5))
+            self.assertGreaterEqual(
+                layout["per_renewal_blocks"], needed + 1,
+                f"{block_size}/{msg_blocks}: reserve {layout['per_renewal_blocks']} < chunks {needed}",
+            )
 
 
 class TestPoolConsumption(unittest.TestCase):

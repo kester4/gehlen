@@ -135,6 +135,25 @@ class FileCounterTest(unittest.TestCase):
             self.assertIsInstance(counter, FileCounter)
             self.assertTrue(str(counter.path).startswith(tmp))
 
+    def test_default_counter_propagates_tamper(self):
+        # A MAC-tampered counter file must refuse, not fall back to
+        # NullCounter and silently disable the anti-rollback check.
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = counter_namespace("device-abc")
+            path = Path(tmp) / "schat" / "counters" / f"{ns}.json"
+            path.parent.mkdir(parents=True)
+            counter = FileCounter(ns, self.KEY, path)
+            counter.advance("pool", 5, "head5", "fp")
+            path.write_text(
+                path.read_text(encoding="utf-8").replace('"cursor": 5', '"cursor": 0'),
+                encoding="utf-8",
+            )
+            with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(
+                os.environ, {"XDG_DATA_HOME": tmp}
+            ):
+                with self.assertRaises(RollbackDetectedError):
+                    default_counter("device-abc", self.KEY)
+
 
 @unittest.skipUnless(WIN, "registry counter requires Windows")
 class RegistryCounterTest(unittest.TestCase):

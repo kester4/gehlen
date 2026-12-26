@@ -52,6 +52,24 @@ def _pool_field(direction: str, kind: str) -> str:
     return f"{direction}_{kind}_pool_id"
 
 
+def _safe_id(value: str, *, what: str = "id") -> str:
+    """Validate an identifier that will be used as a file name.
+
+    ``msg_id`` / transfer ids arrive inside MAC-authenticated envelopes,
+    but the *sender* chooses them — a peer must not be able to steer a
+    write out of ``inbox/`` or ``downloads/`` with ``../`` segments.
+    """
+    if (
+        not value
+        or value in (".", "..")
+        or "/" in value
+        or "\\" in value
+        or "\x00" in value
+    ):
+        raise SchatError(f"unsafe {what}: {value!r}")
+    return value
+
+
 def _sibling(root: Path, suffix: str) -> Path:
     return root.parent / (root.name + suffix)
 
@@ -358,6 +376,7 @@ class Token:
     # -- inbox ------------------------------------------------------------
 
     def save_inbox_message(self, sender_id: str, msg_id: str, payload: bytes) -> Path:
+        _safe_id(msg_id, what="msg_id")
         with self._lock:
             try:
                 text = payload.decode("utf-8")
@@ -390,6 +409,7 @@ class Token:
         self, peer_id: str, msg_id: str, payload: bytes, *, kind: str = "text", path: str | None = None
     ) -> Path:
         """Record an outgoing message in the sent log (history for the GUI)."""
+        _safe_id(msg_id, what="msg_id")
         with self._lock:
             try:
                 text = payload.decode("utf-8")
@@ -412,6 +432,7 @@ class Token:
 
     def save_download(self, sender_id: str, msg_id: str, filename: str, data: bytes) -> Path:
         """Store a received file under downloads/ and log it in the inbox."""
+        _safe_id(msg_id, what="msg_id")
         with self._lock:
             safe_name = Path(filename).name or "file.bin"
             out_path = self.downloads_dir / f"{msg_id}_{safe_name}"

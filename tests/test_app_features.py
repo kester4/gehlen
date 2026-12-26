@@ -3,13 +3,21 @@ Tor management, and a headless GUI smoke test."""
 
 import base64
 import hashlib
+import struct
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
 from schat.ceremony import CeremonyParams, run_ceremony_pair_in_memory
-from schat.errors import SchatError
-from schat.node import send_file_to_peer, serve_in_thread
+from schat.errors import ProtocolError, SchatError
+from schat.node import (
+    FILE_MAGIC,
+    _handle_file_chunk,
+    _parse_file_chunk,
+    send_file_to_peer,
+    serve_in_thread,
+)
 from schat.token import Token
 from schat.tor_manager import TorConfig, find_tor_executable, read_onion_address
 
@@ -47,6 +55,16 @@ class TokenHistoryTest(unittest.TestCase):
         # Released on exit: can lock again.
         with self.token.locked():
             pass
+
+    def test_msg_id_path_traversal_rejected(self):
+        # msg_id comes from a peer's envelope; "../" must not steer the
+        # write out of inbox/ (e.g. onto peers.json in the token root).
+        with self.assertRaises(SchatError):
+            self.token.save_inbox_message("ab" * 16, "../peers", b"pwned")
+        self.assertFalse((Path(self.tmp.name) / "tok" / "peers.json").read_text().count("pwned"))
+        with self.assertRaises(SchatError):
+            self.token.save_download("ab" * 16, "../../evil", "x.bin", b"pwned")
+        self.assertFalse((Path(self.tmp.name) / "evil_x.bin").exists())
 
 
 class TorManagerTest(unittest.TestCase):
@@ -102,6 +120,47 @@ class FileTransferTest(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
+
+
+class _FakeFileServer:
+    def __init__(self):
+        self.file_transfers = {}
+        self.file_lock = threading.Lock()
+
+
+def _chunk(tid=b"0123456789abcdef", index=0, total=2, filename=None, data=b"AAA"):
+    payload = FILE_MAGIC + tid + struct.pack(">II", index, total)
+    if index == 0:
+        name = filename or b"f.bin"
+        payload += struct.pack(">H", len(name)) + name
+    return payload + data
+
+
+class FileChunkValidationTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.token = Token.create(Path(self.tmp.name) / "tok", "Tester")
+
+    def test_index_out_of_range_rejected(self):
+        with self.assertRaises(ProtocolError):
+            _parse_file_chunk(_chunk(index=5, total=2))
+        with self.assertRaises(ProtocolError):
+            _parse_file_chunk(_chunk(index=0, total=0))
+        with self.assertRaises(ProtocolError):
+            _parse_file_chunk(b"short")
+
+    def test_non_hex_transfer_id_rejected(self):
+        with self.assertRaises(ProtocolError):
+            _parse_file_chunk(_chunk(tid=b"zzzzzzzzzzzzzzzz"))
+
+    def test_duplicate_and_total_change_rejected(self):
+        server = _FakeFileServer()
+        _handle_file_chunk(server, self.token, "sender", _chunk(index=1, total=2))
+        with self.assertRaises(ProtocolError):
+            _handle_file_chunk(server, self.token, "sender", _chunk(index=1, total=2))
+        with self.assertRaises(ProtocolError):
+            _handle_file_chunk(server, self.token, "sender", _chunk(index=0, total=3))
 
 
 class GuiSmokeTest(unittest.TestCase):
