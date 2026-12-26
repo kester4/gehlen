@@ -1,0 +1,57 @@
+name: release
+
+# Builds the packaged application (with bundled Tor), writes SHA256SUMS,
+# signs them when a signing key secret is configured, and publishes a
+# GitHub Release for tag pushes (vX.Y.Z).
+# Required secrets (optional): SCHAT_SIGN_KEY = ed25519 private key content
+# for ssh-keygen -Y sign. Without it the release is built UNSIGNED and the
+# build log says so loudly. See docs/RELEASING.md.
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build dependencies
+        run: python -m pip install -e . pyinstaller
+      - name: Fetch bundled Tor
+        run: python scripts/fetch_tor.py
+      - name: Import signing key (if configured)
+        id: signkey
+        if: ${{ env.SCHAT_SIGN_KEY_CONTENT_PRESENT == 'true' }}
+        env:
+          SCHAT_SIGN_KEY_CONTENT_PRESENT: ${{ secrets.SCHAT_SIGN_KEY != '' }}
+          SCHAT_SIGN_KEY_CONTENT: ${{ secrets.SCHAT_SIGN_KEY }}
+        shell: pwsh
+        run: |
+          $path = Join-Path $env:RUNNER_TEMP "schat_release_ed25519"
+          Set-Content -Path $path -Value $env:SCHAT_SIGN_KEY_CONTENT -NoNewline
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "path=$path"
+      - name: Build release artifacts (zipapp + PyInstaller bundle + SHA256SUMS)
+        env:
+          SCHAT_SIGN_KEY: ${{ steps.signkey.outputs.path }}
+        run: python scripts/make_release.py
+      - name: Verify artifacts and signature
+        run: python scripts/make_release.py --verify release
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: schat-release
+          path: release/*
+      - name: Publish GitHub Release
+        if: ${{ startsWith(github.ref, 'refs/tags/') }}
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/*
+          generate_release_notes: true
