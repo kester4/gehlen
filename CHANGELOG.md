@@ -20,6 +20,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Reliability and UX batch: persistent outbox with retry, chunked long
+  messages, pool-budget reporting and ceremony sizing planner, file
+  progress/SHA-256 V2 integrity with persistent transfer state, history
+  search/pin/TTL/local delete/unread state, named groups, peer ping and
+  revocation protocol, multi-device alias registry, and a hardware-counter
+  interface.  GUI gains a multi-line composer, search, view/send to named
+  groups (create/edit via CLI), budget and outbox controls.
+- `docs/FORMAL_MODEL.md` (pool state-machine invariants) and
+  `docs/AUDIT_CHECKLIST.md` for independent review.
 - POSIX `FileCounter` (XDG data dir, MAC-protected) as the default external
   monotonic counter off Windows, with persistence/tamper/default-selection
   tests; `scripts/linux_check.sh` runs the full suite plus a real Tor

@@ -21,11 +21,14 @@ from tkinter import filedialog, messagebox, simpledialog
 from . import __version__
 from .ceremony import CeremonyParams, TcpChannel, run_ceremony, tcp_listen
 from .node import (
+    ping_peer,
     send_file_to_peer,
     send_group_text,
+    send_revoke_to_peer,
     send_text_to_peer,
     serve_in_thread,
 )
+from .outbox import enqueue_group_text, enqueue_text, flush_outbox
 from .renewal import renew_with_peer
 from .token import Token
 from .tor_manager import TorProcess, find_tor_executable
@@ -44,11 +47,16 @@ class SchatApp:
         self._lock_cm = None
         self._server = None
         self._tor = TorProcess()
-        self._selected_peer: str | None = None  # None = GROUP_ITEM view
+        self._selected_peer: str | None = None  # None = group/all view
+        self._selected_group: str | None = None
+        self._contact_rows: list[tuple[str, str | None]] = []
         self._last_conv_count = -1
+        self._last_search_query = ""
 
         self.listen_var = tk.StringVar(value="127.0.0.1:7777")
         self.socks_var = tk.StringVar(value="127.0.0.1:9050")
+        self.ttl_var = tk.StringVar(value="")
+        self.search_var = tk.StringVar(value="")
         self.status_var = tk.StringVar(value="No token open. Create or open one to begin.")
 
         self._build_ui()
@@ -88,6 +96,10 @@ class SchatApp:
             ("Ceremony — join…", lambda: self._ceremony_dialog(host=False)),
             ("Renew pools", self._renew_selected),
             ("Peer address…", self._set_address_selected),
+            ("Pool budget", self._show_budget),
+            ("Flush outbox", self._flush_outbox_clicked),
+            ("Ping peer", self._ping_selected),
+            ("Revoke peer", self._revoke_selected),
         ]:
             tk.Button(left, text=label, command=cmd, relief="flat", bg=bg, anchor="w").pack(fill="x", pady=1)
 
@@ -96,6 +108,10 @@ class SchatApp:
         self.chat_title = tk.Label(right, text="No conversation selected", bg=bg,
                                    font=("TkDefaultFont", 11, "bold"))
         self.chat_title.pack(anchor="w")
+        search_row = tk.Frame(right, bg=bg)
+        search_row.pack(fill="x", pady=(4, 0))
+        tk.Entry(search_row, textvariable=self.search_var).pack(side="left", fill="x", expand=True)
+        tk.Button(search_row, text="Search", command=lambda: self._refresh_conversation(force=True)).pack(side="left", padx=6)
         chat_frame = tk.Frame(right, bg=bg)
         chat_frame.pack(fill="both", expand=True, pady=6)
         self.chat = tk.Text(chat_frame, wrap="word", state="disabled", relief="flat",
@@ -107,9 +123,10 @@ class SchatApp:
 
         send_row = tk.Frame(right, bg=bg)
         send_row.pack(fill="x")
-        self.msg_entry = tk.Entry(send_row)
-        self.msg_entry.pack(side="left", fill="x", expand=True, ipady=4)
-        self.msg_entry.bind("<Return>", lambda _e: self._send_clicked())
+        self.msg_entry = tk.Text(send_row, height=3, relief="flat", highlightthickness=1,
+                                 highlightbackground="#ddd8ce", bg="#ffffff", padx=6, pady=4)
+        self.msg_entry.pack(side="left", fill="x", expand=True)
+        self.msg_entry.bind("<Control-Return>", lambda _e: self._send_clicked())
         tk.Button(send_row, text="Attach", command=self._attach_file).pack(side="left", padx=6)
         tk.Button(send_row, text="Send", command=self._send_clicked).pack(side="left")
 
@@ -127,6 +144,8 @@ class SchatApp:
         tk.Entry(dlg, textvariable=self.listen_var).pack(fill="x", padx=14)
         tk.Label(dlg, text="Tor SOCKS (empty = direct TCP)").pack(anchor="w", **pad)
         tk.Entry(dlg, textvariable=self.socks_var).pack(fill="x", padx=14)
+        tk.Label(dlg, text="Disappearing-message TTL (seconds, empty = keep)").pack(anchor="w", **pad)
+        tk.Entry(dlg, textvariable=self.ttl_var).pack(fill="x", padx=14)
         tk.Label(dlg, text="Tor").pack(anchor="w", **pad)
         row = tk.Frame(dlg)
         row.pack(fill="x", padx=14)
@@ -202,10 +221,18 @@ class SchatApp:
     # -- contacts / conversation ------------------------------------------
 
     def _refresh_contacts(self) -> None:
+        self._selected_peer = None
+        self._selected_group = None
+        self._last_conv_count = -1
         self.contacts.delete(0, "end")
+        self._contact_rows = [("all", None)]
         self.contacts.insert("end", GROUP_ITEM)
         if self.token:
+            for group in self.token.list_groups():
+                self._contact_rows.append(("group", group["name"]))
+                self.contacts.insert("end", f"★ {group['name']} ({len(group['peer_ids'])} members)")
             for entry in sorted(self.token.peers.values(), key=lambda e: e.get("name", "")):
+                self._contact_rows.append(("peer", entry["peer_id"]))
                 marker = "" if entry.get("group", True) else " (not in group)"
                 self.contacts.insert("end", f"{entry.get('name')}  [{entry['peer_id'][:8]}]{marker}")
         if self.contacts.size():
@@ -218,17 +245,20 @@ class SchatApp:
 
     def _on_contact_selected(self) -> None:
         sel = self.contacts.curselection()
-        if not sel:
+        if not sel or sel[0] >= len(self._contact_rows):
             return
-        index = sel[0]
-        if index == 0:
-            self._selected_peer = None
+        kind, value = self._contact_rows[sel[0]]
+        self._selected_peer = None
+        self._selected_group = None
+        if kind == "all":
             self.chat_title.configure(text="Group conversation")
-        else:
-            entries = self._peer_entries()
-            if index - 1 < len(entries):
-                self._selected_peer = entries[index - 1]["peer_id"]
-                self.chat_title.configure(text=f"Chat with {entries[index - 1].get('name')}")
+        elif kind == "group":
+            self._selected_group = value
+            self.chat_title.configure(text=f"Group: {value}")
+        elif kind == "peer" and self.token and value in self.token.peers:
+            self._selected_peer = value
+            self.chat_title.configure(text=f"Chat with {self.token.peers[value].get('name')}")
+            self.token.mark_peer_read(value)
         self._refresh_conversation(force=True)
 
     def _peer_name(self, peer_id: str) -> str:
@@ -239,19 +269,30 @@ class SchatApp:
     def _refresh_conversation(self, force: bool = False) -> None:
         if self.token is None:
             return
-        if self._selected_peer is None:
-            group_ids = {e["peer_id"] for e in self.token.group_peers()}
+        if self._selected_peer is not None:
+            items = self.token.conversation(self._selected_peer)
+        elif self._selected_group:
+            try:
+                group_ids = {e["peer_id"] for e in self.token.group_members(self._selected_group)}
+            except Exception:
+                group_ids = set()
             items = [i for i in self.token.conversation() if i["peer_id"] in group_ids]
         else:
-            items = self.token.conversation(self._selected_peer)
-        if not force and len(items) == self._last_conv_count:
+            group_ids = {e["peer_id"] for e in self.token.group_peers()}
+            items = [i for i in self.token.conversation() if i["peer_id"] in group_ids]
+        query = self.search_var.get().strip().casefold()
+        if query:
+            items = [i for i in items if query in str(i.get("text", "")).casefold()]
+        if not force and len(items) == self._last_conv_count and query == self._last_search_query:
             return
         self._last_conv_count = len(items)
+        self._last_search_query = query
         lines = []
         for item in items:
             who = "me" if item["direction"] == "out" else self._peer_name(item["peer_id"])
             when = str(item.get("ts", ""))[11:19]
-            lines.append(f"[{when}] {who}: {item.get('text', '')}")
+            pin = "★ " if item.get("pinned") else ""
+            lines.append(f"[{when}] {pin}{who}: {item.get('text', '')}")
         self.chat.configure(state="normal")
         self.chat.delete("1.0", "end")
         self.chat.insert("end", "\n".join(lines))
@@ -260,6 +301,11 @@ class SchatApp:
 
     def _poll_inbox(self) -> None:
         try:
+            if self.token is not None:
+                try:
+                    self.token.purge_expired()
+                except Exception:
+                    pass
             self._refresh_conversation()
         finally:
             self.root.after(1000, self._poll_inbox)
@@ -305,6 +351,14 @@ class SchatApp:
         self._server = server
         self.node_btn.configure(text="Stop node")
         self._set_status(f"Node serving at {address} (publish via Tor hidden service → this address)")
+        socks = self._socks()
+
+        def _flush_done(results):
+            acked = sum(1 for item in results.values() if item.get("status") == "acked")
+            failed = sum(1 for item in results.values() if item.get("status") == "failed")
+            self._set_status(f"Outbox flushed: {acked} acked, {failed} failed")
+
+        self._run_bg(lambda: flush_outbox(token, socks=socks), _flush_done)
 
     def _stop_node(self, silent: bool = False) -> None:
         if self._server is None:
@@ -323,18 +377,21 @@ class SchatApp:
     # -- tor ----------------------------------------------------------------
 
     def _start_tor(self) -> None:
+        socks = self._socks()
+        listen = self.listen_var.get().strip()
+        token_root = self.token.root if self.token else Path(".")
+
         def work():
             from .tor_manager import TorConfig, wait_for_onion_address
 
             cfg = TorConfig(
-                data_dir=str(Path(self.token.root) / "tor-data") if self.token else "tor-data",
-                hidden_service_dir=str(Path(self.token.root) / "tor-hidden") if self.token else "tor-hidden",
-                socks_port=int(self._socks().rsplit(":", 1)[-1]) if self._socks() else 9050,
+                data_dir=str(token_root / "tor-data"),
+                hidden_service_dir=str(token_root / "tor-hidden"),
+                socks_port=int(socks.rsplit(":", 1)[-1]) if socks else 9050,
                 hidden_port=7777,
-                target_port=int(self.listen_var.get().rsplit(":", 1)[-1]),
+                target_port=int(listen.rsplit(":", 1)[-1]),
             )
-            root = self.token.root if self.token else Path(".")
-            torrc = cfg.write_torrc(root / "torrc.schat")
+            torrc = cfg.write_torrc(token_root / "torrc.schat")
             self._tor.start(torrc)
             return wait_for_onion_address(cfg.hidden_service_dir, timeout=120)
 
@@ -348,32 +405,63 @@ class SchatApp:
 
     # -- sending ------------------------------------------------------------
 
+    def _ttl_seconds(self) -> float | None:
+        value = self.ttl_var.get().strip()
+        if not value:
+            return None
+        ttl = float(value)
+        if ttl <= 0:
+            raise ValueError("TTL must be positive")
+        return ttl
+
     def _send_clicked(self) -> None:
         token = self._require_token()
         if token is None:
             return
-        text = self.msg_entry.get().strip()
+        text = self.msg_entry.get("1.0", "end").strip()
         if not text:
             return
-        self.msg_entry.delete(0, "end")
+        try:
+            ttl = self._ttl_seconds()
+        except ValueError as exc:
+            messagebox.showerror("schat", str(exc))
+            return
+        self.msg_entry.delete("1.0", "end")
         socks = self._socks()
+        group_name = self._selected_group
         if self._selected_peer is None:
             def work():
-                results = send_group_text(token, text, socks=socks)
+                try:
+                    targets = [e["peer_id"] for e in (token.group_members(group_name) if group_name else token.group_peers())]
+                    results = send_group_text(token, text, socks=socks, group=group_name, ttl_seconds=ttl)
+                except Exception:
+                    enqueue_group_text(token, text, group=group_name, ttl_seconds=ttl)
+                    return ("queued", 0, 0)
                 for peer_id, msg_id in results.items():
-                    token.save_sent_message(peer_id, msg_id, text.encode("utf-8"))
-                return results
+                    token.save_sent_message(peer_id, msg_id, text.encode("utf-8"), ttl_seconds=ttl)
+                missing = [pid for pid in targets if pid not in results]
+                for peer_id in missing:
+                    enqueue_text(token, peer_id, text, ttl_seconds=ttl)
+                return ("partial" if missing else "sent", len(results), len(missing))
 
-            self._run_bg(work, lambda r: (self._set_status(f"Group message delivered to {len(r)} peer(s)"), self._refresh_conversation(force=True)))
+            def _done(r):
+                self._set_status(f"Group message {r[0]} ({r[1]} peer(s), {r[2]} queued)")
+                self._refresh_conversation(force=True)
+
+            self._run_bg(work, _done)
         else:
             peer_id = self._selected_peer
 
             def work():
-                msg_id = send_text_to_peer(token, peer_id, text, socks=socks)
-                token.save_sent_message(peer_id, msg_id, text.encode("utf-8"))
-                return msg_id
+                try:
+                    msg_id = send_text_to_peer(token, peer_id, text, socks=socks, ttl_seconds=ttl)
+                except Exception:
+                    enqueue_text(token, peer_id, text, ttl_seconds=ttl)
+                    return "queued"
+                token.save_sent_message(peer_id, msg_id, text.encode("utf-8"), ttl_seconds=ttl)
+                return "sent"
 
-            self._run_bg(work, lambda _r: (self._set_status("Message delivered"), self._refresh_conversation(force=True)))
+            self._run_bg(work, lambda r: (self._set_status(f"Message {r}"), self._refresh_conversation(force=True)))
 
     def _attach_file(self) -> None:
         token = self._require_token()
@@ -383,19 +471,37 @@ class SchatApp:
         if not path:
             return
         socks = self._socks()
-        targets = (
-            [e["peer_id"] for e in token.group_peers()]
-            if self._selected_peer is None
-            else [self._selected_peer]
-        )
+        try:
+            if self._selected_peer is not None:
+                targets = [self._selected_peer]
+            elif self._selected_group:
+                targets = [e["peer_id"] for e in token.group_members(self._selected_group)]
+            else:
+                targets = [e["peer_id"] for e in token.group_peers()]
+        except Exception as exc:
+            messagebox.showerror("schat", str(exc))
+            return
         if not targets:
             messagebox.showinfo("schat", "No peer selected for file transfer.")
             return
 
         def work():
             out = []
+            failures = []
             for peer_id in targets:
-                result = send_file_to_peer(token, peer_id, path, socks=socks)
+                try:
+                    result = send_file_to_peer(
+                        token,
+                        peer_id,
+                        path,
+                        socks=socks,
+                        progress=lambda done, total: self.root.after(
+                            0, lambda d=done, t=total: self._set_status(f"Sending file {d}/{t} chunks")
+                        ),
+                    )
+                except Exception as exc:  # noqa: BLE001 - record and continue
+                    failures.append((peer_id, str(exc)))
+                    continue
                 token.save_sent_message(
                     peer_id,
                     result["msg_ids"][0],
@@ -404,9 +510,14 @@ class SchatApp:
                     path=str(path),
                 )
                 out.append((peer_id, result))
-            return out
+            return out, failures
 
-        self._run_bg(work, lambda r: (self._set_status(f"File sent to {len(r)} peer(s)"), self._refresh_conversation(force=True)))
+        def _done(result):
+            out, failures = result
+            self._set_status(f"File sent to {len(out)} peer(s), {len(failures)} failed")
+            self._refresh_conversation(force=True)
+
+        self._run_bg(work, _done)
 
     def _renew_selected(self) -> None:
         token = self._require_token()
@@ -415,10 +526,65 @@ class SchatApp:
                 messagebox.showinfo("schat", "Select a single peer to renew pools with.")
             return
         peer_id = self._selected_peer
+        socks = self._socks()
         self._run_bg(
-            lambda: renew_with_peer(token, peer_id, socks=self._socks()),
+            lambda: renew_with_peer(token, peer_id, socks=socks),
             lambda _r: (self._set_status("Pools renewed"), self._refresh_contacts()),
         )
+
+    def _show_budget(self) -> None:
+        token = self._require_token()
+        if token is None:
+            return
+        if self._selected_peer and self._selected_peer not in token.peers:
+            messagebox.showerror("schat", "Selected peer no longer exists")
+            return
+        budget = token.pool_budget(self._selected_peer)
+        lines = []
+        for peer_id, info in budget.items():
+            for name, pool in info["pools"].items():
+                lines.append(f"{info.get('name')} {name}: {pool['remaining_blocks']}/{pool['total_blocks']} blocks")
+            lines.extend(info["warnings"])
+        messagebox.showinfo("Pool budget", "\n".join(lines) or "No pools yet")
+
+    def _flush_outbox_clicked(self) -> None:
+        token = self._require_token()
+        if token is None:
+            return
+        socks = self._socks()
+
+        def _done(results):
+            acked = sum(1 for item in results.values() if item.get("status") == "acked")
+            failed = sum(1 for item in results.values() if item.get("status") == "failed")
+            self._set_status(f"Outbox flushed: {acked} acked, {failed} failed")
+
+        self._run_bg(lambda: flush_outbox(token, socks=socks), _done)
+
+    def _ping_selected(self) -> None:
+        token = self._require_token()
+        if token is None or not self._selected_peer:
+            messagebox.showinfo("schat", "Select a single peer to ping.")
+            return
+        peer_id = self._selected_peer
+        socks = self._socks()
+        self._run_bg(lambda: ping_peer(token, peer_id, socks=socks), lambda r: self._set_status(f"Ping OK: {r.get('device_id', '')[:8]}"))
+
+    def _revoke_selected(self) -> None:
+        token = self._require_token()
+        if token is None or not self._selected_peer:
+            messagebox.showinfo("schat", "Select a single peer to revoke.")
+            return
+        peer_id = self._selected_peer
+        if not messagebox.askyesno("Revoke peer", "Destroy local pools and ask the peer to destroy theirs?"):
+            return
+        socks = self._socks()
+
+        def work():
+            send_revoke_to_peer(token, peer_id, socks=socks)
+            token.remove_peer(peer_id)
+            return peer_id
+
+        self._run_bg(work, lambda _r: (self._set_status("Peer revoked"), self._refresh_contacts()))
 
     def _set_address_selected(self) -> None:
         token = self._require_token()
@@ -485,25 +651,36 @@ class SchatApp:
         progress.pack(pady=6)
 
         def confirm(sas: str) -> bool:
-            self.root.after(0, lambda: sas_label.configure(text=f"SAS: {sas[:4]} {sas[4:]}"))
+            try:
+                self.root.after(0, lambda: sas_label.configure(text=f"SAS: {sas[:4]} {sas[4:]}"))
+            except tk.TclError:
+                pass
             confirm_state["event"].wait(timeout=600)
             return confirm_state["result"]
 
         def start():
+            start_btn.configure(state="disabled")
+            if host:
+                block_size = int(block_var.get())
+                msg_blocks = int(blocks_var.get())
+                renewals = int(renew_var.get())
+                port = int(port_var.get())
+                guest_host = None
+            else:
+                block_size = msg_blocks = renewals = None
+                port = int(port_var.get())
+                guest_host = host_var.get().strip()
+
             def work():
                 if host:
-                    params = CeremonyParams(
-                        block_size=int(block_var.get()),
-                        msg_blocks=int(blocks_var.get()),
-                        renewals=int(renew_var.get()),
-                    )
-                    listener = tcp_listen("127.0.0.1", int(port_var.get()))
+                    params = CeremonyParams(block_size=block_size, msg_blocks=msg_blocks, renewals=renewals)
+                    listener = tcp_listen("127.0.0.1", port)
                     listener.settimeout(600)
                     conn, _addr = listener.accept()
                     listener.close()
                     with conn:
                         return run_ceremony(TcpChannel(conn), token, is_host=True, confirm=confirm, params=params)
-                with connect_direct(f"{host_var.get().strip()}:{int(port_var.get())}", timeout=600) as conn:
+                with connect_direct(f"{guest_host}:{port}", timeout=600) as conn:
                     return run_ceremony(TcpChannel(conn), token, is_host=False, confirm=confirm)
 
             def done(result):
@@ -525,7 +702,15 @@ class SchatApp:
 
             threading.Thread(target=worker, daemon=True).start()
 
-        tk.Button(dlg, text="Start ceremony", command=start).pack(pady=10)
+        start_btn = tk.Button(dlg, text="Start ceremony", command=start)
+        start_btn.pack(pady=10)
+
+        def _on_close():
+            confirm_state["result"] = False
+            confirm_state["event"].set()
+            dlg.destroy()
+
+        dlg.protocol("WM_DELETE_WINDOW", _on_close)
 
 
 def main(argv: list[str] | None = None) -> int:

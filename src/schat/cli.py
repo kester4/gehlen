@@ -24,7 +24,16 @@ import time
 from . import __version__
 from .ceremony import CeremonyParams, TcpChannel, run_ceremony, tcp_listen
 from .errors import SchatError
-from .node import make_server, send_file_to_peer, send_group_text, send_text_to_peer
+from .node import (
+    make_server,
+    ping_peer,
+    send_file_to_peer,
+    send_group_text,
+    send_revoke_to_peer,
+    send_text_to_peer,
+)
+from .outbox import delete_outbox_item, enqueue_group_text, enqueue_text, flush_outbox, list_outbox
+from .pool import ceremony_plan
 from .renewal import renew_with_peer
 from .token import Token
 from .tor_manager import TorConfig, check_socks_listening, read_onion_address
@@ -187,9 +196,11 @@ def _message_text(args) -> str:
 def _cmd_send(args) -> int:
     token = Token(args.dir)
     entry = token.get_peer(args.peer)
+    text = _message_text(args)
     msg_id = send_text_to_peer(
-        token, entry["peer_id"], _message_text(args), address=args.address, socks=args.socks
+        token, entry["peer_id"], text, address=args.address, socks=args.socks, ttl_seconds=args.ttl
     )
+    token.save_sent_message(entry["peer_id"], msg_id, text.encode("utf-8"), ttl_seconds=args.ttl)
     print(f"sent to {entry.get('name')} (msg_id={msg_id})")
     return 0
 
@@ -198,7 +209,12 @@ def _cmd_send_file(args) -> int:
     token = Token(args.dir)
     entry = token.get_peer(args.peer)
     result = send_file_to_peer(
-        token, entry["peer_id"], args.path, address=args.address, socks=args.socks
+        token,
+        entry["peer_id"],
+        args.path,
+        address=args.address,
+        socks=args.socks,
+        progress=lambda done, total: print(f"file progress: {done}/{total}", flush=True),
     )
     token.save_sent_message(
         entry["peer_id"],
@@ -208,15 +224,24 @@ def _cmd_send_file(args) -> int:
         path=str(args.path),
     )
     print(f"file sent to {entry.get('name')} ({result['chunks']} chunks, transfer={result['transfer_id']})")
+    if result.get("sha256") is None:
+        print("warning: V1 file format used (block too small for SHA-256 digest)")
     return 0
 
 
 def _cmd_group_send(args) -> int:
     token = Token(args.dir)
-    results = send_group_text(token, _message_text(args), socks=args.socks)
+    text = _message_text(args)
+    targets = [e["peer_id"] for e in (token.group_members(args.group) if args.group else token.group_peers())]
+    results = send_group_text(token, text, socks=args.socks, group=args.group, ttl_seconds=args.ttl)
     names = {pid: token.peers[pid].get("name", pid[:8]) for pid in results}
     for peer_id, msg_id in results.items():
+        token.save_sent_message(peer_id, msg_id, text.encode("utf-8"), ttl_seconds=args.ttl)
         print(f"sent to {names[peer_id]} (msg_id={msg_id})")
+    for peer_id in targets:
+        if peer_id not in results:
+            enqueue_text(token, peer_id, text, ttl_seconds=args.ttl)
+            print(f"queued for {token.peers[peer_id].get('name', peer_id[:8])}")
     return 0
 
 
@@ -241,6 +266,154 @@ def _cmd_renew(args) -> int:
     print(f"pools renewed with {entry.get('name')}")
     print(json.dumps(result["pool_ids"], indent=2))
     return 0
+
+
+def _cmd_budget(args) -> int:
+    token = Token(args.dir)
+    peer_id = token.get_peer(args.peer)["peer_id"] if args.peer else None
+    print(json.dumps(token.pool_budget(peer_id), indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_ceremony_plan(args) -> int:
+    plan = ceremony_plan(args.block_size, args.messages_per_day, args.days, renewals=args.renewals)
+    print(json.dumps(plan, indent=2))
+    return 0
+
+
+def _cmd_ping(args) -> int:
+    token = Token(args.dir)
+    entry = token.get_peer(args.peer)
+    print(json.dumps(ping_peer(token, entry["peer_id"], address=args.address, socks=args.socks), indent=2))
+    return 0
+
+
+def _cmd_revoke(args) -> int:
+    token = Token(args.dir)
+    entry = token.get_peer(args.peer)
+    send_revoke_to_peer(token, entry["peer_id"], address=args.address, socks=args.socks)
+    token.remove_peer(entry["peer_id"])
+    print(f"revoked {entry.get('name')}")
+    return 0
+
+
+def _cmd_outbox(args) -> int:
+    token = Token(args.dir)
+    if args.action == "list":
+        for item in list_outbox(token, status=args.status):
+            print(f"{item['id']} {item['status']} attempts={item['attempts']} peer={item['peer_id'][:8]} text={item['text']!r} error={item.get('error')}")
+        return 0
+    if args.action == "enqueue":
+        if args.peer:
+            entry = token.get_peer(args.peer)
+            item = enqueue_text(token, entry["peer_id"], _message_text(args), ttl_seconds=args.ttl)
+            print(f"queued {item['id']} for {entry.get('name')}")
+        else:
+            items = enqueue_group_text(token, _message_text(args), group=args.group, ttl_seconds=args.ttl)
+            print(f"queued {len(items)} group message(s)")
+        return 0
+    if args.action == "flush":
+        results = flush_outbox(token, socks=args.socks)
+        for item in results.values():
+            print(f"{item['id']} {item['status']} msg_id={item.get('msg_id')} error={item.get('error')}")
+        return 0 if all(i["status"] == "acked" for i in results.values()) else 1
+    if args.action == "delete":
+        if not args.item_id:
+            raise SchatError("--item-id is required for outbox delete")
+        print(f"deleted={delete_outbox_item(token, args.item_id)}")
+        return 0
+    raise SchatError(f"unknown outbox action {args.action}")
+
+
+def _cmd_groups(args) -> int:
+    token = Token(args.dir)
+    if args.action == "list":
+        for group in token.list_groups():
+            print(f"{group['name']}: {len(group['peer_ids'])} member(s)")
+        return 0
+    if args.action == "create":
+        if not args.name:
+            raise SchatError("--name is required for groups create")
+        peer_ids = []
+        for selector in args.peers:
+            peer_ids.append(token.get_peer(selector)["peer_id"])
+        group = token.create_group(args.name, peer_ids)
+        print(f"created group {group['name']} with {len(group['peer_ids'])} member(s)")
+        return 0
+    if args.action in ("add", "remove"):
+        if not args.name or not args.peer:
+            raise SchatError("--name and --peer are required")
+        entry = token.get_peer(args.peer)
+        if args.action == "add":
+            token.add_peer_to_group(args.name, entry["peer_id"])
+            print(f"added {entry.get('name')} to {args.name}")
+        else:
+            token.remove_peer_from_group(args.name, entry["peer_id"])
+            print(f"removed {entry.get('name')} from {args.name}")
+        return 0
+    if args.action == "delete":
+        if not args.name:
+            raise SchatError("--name is required for groups delete")
+        token.delete_group(args.name)
+        print(f"deleted group {args.name}")
+        return 0
+    raise SchatError(f"unknown groups action {args.action}")
+
+
+def _cmd_devices(args) -> int:
+    token = Token(args.dir)
+    if args.action == "list":
+        for device in token.list_devices():
+            print(f"{device['alias']}: {device['device_id']}")
+        return 0
+    if args.action == "register":
+        if not args.alias or not args.device_id:
+            raise SchatError("--alias and --device-id are required for devices register")
+        token.register_device(args.alias, args.device_id)
+        print(f"registered {args.alias} -> {args.device_id}")
+        return 0
+    raise SchatError(f"unknown devices action {args.action}")
+
+
+def _cmd_history(args) -> int:
+    token = Token(args.dir)
+    peer_id = token.get_peer(args.peer)["peer_id"] if args.peer else None
+    if args.action == "search":
+        if not args.query:
+            raise SchatError("--query is required for history search")
+        for item in token.search_history(args.query, peer_id):
+            print(f"[{item['ts']}] {item['direction']} {item['peer_id'][:8]} {item['text']}")
+        return 0
+    if args.action == "pin":
+        if not args.msg_id:
+            raise SchatError("--msg-id is required for history pin")
+        token.set_message_meta(args.msg_id, pinned=not args.unpin)
+        print(f"pinned={not args.unpin} msg_id={args.msg_id}")
+        return 0
+    if args.action == "delete":
+        if not args.msg_id:
+            raise SchatError("--msg-id is required for history delete")
+        print(f"deleted={token.delete_message(args.msg_id)}")
+        return 0
+    if args.action == "ttl":
+        if not args.msg_id or args.seconds is None:
+            raise SchatError("--msg-id and --seconds are required for history ttl")
+        token.set_message_meta(args.msg_id, ttl_seconds=args.seconds)
+        print(f"ttl set for {args.msg_id}: {args.seconds}s (local copy only)")
+        return 0
+    if args.action == "purge":
+        print(f"purged {len(token.purge_expired())} expired message(s)")
+        return 0
+    if args.action == "unread":
+        print(json.dumps(token.unread_counts(), indent=2))
+        return 0
+    if args.action == "mark-read":
+        if not args.peer:
+            raise SchatError("--peer is required for history mark-read")
+        token.mark_peer_read(peer_id)
+        print(f"marked {args.peer} as read")
+        return 0
+    raise SchatError(f"unknown history action {args.action}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -303,6 +476,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--message-file", default=None)
     p.add_argument("--address", default=None, help="override peer address")
     p.add_argument("--socks", default=None, help="Tor SOCKS address, e.g. 127.0.0.1:9050")
+    p.add_argument("--ttl", type=float, default=None, help="local disappearing-message TTL in seconds")
     p.set_defaults(func=_cmd_send)
 
     p = sub.add_parser("send-file", help="send a file to one peer (chunked OTP envelopes)")
@@ -318,6 +492,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--message", default="")
     p.add_argument("--message-file", default=None)
     p.add_argument("--socks", default=None, help="Tor SOCKS address, e.g. 127.0.0.1:9050")
+    p.add_argument("--group", default=None, help="named group to send to (default: all group-flagged peers)")
+    p.add_argument("--ttl", type=float, default=None, help="local disappearing-message TTL in seconds")
     p.set_defaults(func=_cmd_group_send)
 
     p = sub.add_parser("inbox", help="list decrypted messages received by this token")
@@ -354,6 +530,70 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--socks", default=None, help="Tor SOCKS address, e.g. 127.0.0.1:9050")
     p.set_defaults(func=_cmd_renew)
 
+    p = sub.add_parser("budget", help="show remaining pool budget per peer (JSON)")
+    p.add_argument("--dir", required=True)
+    p.add_argument("--peer", default=None)
+    p.set_defaults(func=_cmd_budget)
+
+    p = sub.add_parser("ceremony-plan", help="suggest ceremony sizing for a traffic forecast")
+    p.add_argument("--block-size", type=int, default=4096)
+    p.add_argument("--messages-per-day", type=int, required=True)
+    p.add_argument("--days", type=int, required=True)
+    p.add_argument("--renewals", type=int, default=2)
+    p.set_defaults(func=_cmd_ceremony_plan)
+
+    p = sub.add_parser("ping", help="probe a peer's node")
+    p.add_argument("--dir", required=True)
+    p.add_argument("--peer", required=True)
+    p.add_argument("--address", default=None)
+    p.add_argument("--socks", default=None)
+    p.set_defaults(func=_cmd_ping)
+
+    p = sub.add_parser("revoke", help="revoke a peer (ask it to destroy its pools, then remove locally)")
+    p.add_argument("--dir", required=True)
+    p.add_argument("--peer", required=True)
+    p.add_argument("--address", default=None)
+    p.add_argument("--socks", default=None)
+    p.set_defaults(func=_cmd_revoke)
+
+    p = sub.add_parser("outbox", help="persistent queue for failed text deliveries")
+    p.add_argument("--dir", required=True)
+    p.add_argument("action", choices=["list", "enqueue", "flush", "delete"])
+    p.add_argument("--status", default=None)
+    p.add_argument("--peer", default=None)
+    p.add_argument("--group", default=None)
+    p.add_argument("--message", default="")
+    p.add_argument("--message-file", default=None)
+    p.add_argument("--ttl", type=float, default=None)
+    p.add_argument("--socks", default=None)
+    p.add_argument("--item-id", default=None)
+    p.set_defaults(func=_cmd_outbox)
+
+    p = sub.add_parser("groups", help="named groups")
+    p.add_argument("--dir", required=True)
+    p.add_argument("action", choices=["list", "create", "add", "remove", "delete"])
+    p.add_argument("--name", default=None)
+    p.add_argument("--peers", nargs="*", default=[])
+    p.add_argument("--peer", default=None)
+    p.set_defaults(func=_cmd_groups)
+
+    p = sub.add_parser("devices", help="multi-device alias registry (bookkeeping)")
+    p.add_argument("--dir", required=True)
+    p.add_argument("action", choices=["list", "register"])
+    p.add_argument("--alias", default=None)
+    p.add_argument("--device-id", default=None)
+    p.set_defaults(func=_cmd_devices)
+
+    p = sub.add_parser("history", help="search, pin, delete, TTL and unread state")
+    p.add_argument("--dir", required=True)
+    p.add_argument("action", choices=["search", "pin", "delete", "ttl", "purge", "unread", "mark-read"])
+    p.add_argument("--peer", default=None)
+    p.add_argument("--query", default="")
+    p.add_argument("--msg-id", default=None)
+    p.add_argument("--seconds", type=float, default=None)
+    p.add_argument("--unpin", action="store_true")
+    p.set_defaults(func=_cmd_history)
+
     return parser
 
 
@@ -364,6 +604,9 @@ def main(argv: list[str] | None = None) -> int:
         return int(args.func(args))
     except SchatError as exc:
         print(f"schat: error: {exc}", file=sys.stderr)
+        return 1
+    except ValueError as exc:
+        print(f"schat: invalid argument: {exc}", file=sys.stderr)
         return 1
     except (ConnectionError, OSError) as exc:
         print(f"schat: transport error: {exc}", file=sys.stderr)

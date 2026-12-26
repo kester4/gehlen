@@ -33,7 +33,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .anchor import AnchorStore
@@ -74,6 +74,22 @@ def _sibling(root: Path, suffix: str) -> Path:
     return root.parent / (root.name + suffix)
 
 
+def _iso_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _parse_iso(value: str | None) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
 class Token:
     def __init__(self, root: Path, *, master_key: bytes | None = None, counter=_AUTO_COUNTER):
         self.root = Path(root)
@@ -88,10 +104,19 @@ class Token:
         self.inbox_dir = self.root / "inbox"
         self.sent_dir = self.root / "sent"
         self.downloads_dir = self.root / "downloads"
+        self.outbox_dir = self.root / "outbox"
+        self.transfers_dir = self.root / "transfers"
+        self.meta_dir = self.root / "meta"
         self.pools_dir.mkdir(parents=True, exist_ok=True)
         self.inbox_dir.mkdir(parents=True, exist_ok=True)
         self.sent_dir.mkdir(parents=True, exist_ok=True)
         self.downloads_dir.mkdir(parents=True, exist_ok=True)
+        self.outbox_dir.mkdir(parents=True, exist_ok=True)
+        self.transfers_dir.mkdir(parents=True, exist_ok=True)
+        self.meta_dir.mkdir(parents=True, exist_ok=True)
+        # Optional local disappearing-message TTL applied when the node saves
+        # incoming messages.  Local only: it never deletes the peer's copy.
+        self.default_inbox_ttl_seconds: float | None = None
         self._master_key = self._resolve_master_key(master_key)
         self.anchor = AnchorStore(_sibling(self.root, ".anchor.json"), self._master_key)
         # External monotonic counter (OS-backed where available): maxima
@@ -251,6 +276,36 @@ class Token:
                     return entry
             raise PeerNotFoundError(f"peer not found: {selector!r}")
 
+    # -- multi-device registry (bookkeeping only; pools stay pairwise) ----
+
+    def _devices_path(self) -> Path:
+        return self.root / "devices.json"
+
+    def _load_devices(self) -> dict:
+        path = self._devices_path()
+        if not path.exists():
+            return {}
+        try:
+            return json.loads(path.read_text("utf-8"))
+        except json.JSONDecodeError as exc:
+            raise SchatError(f"corrupt device registry {path}: {exc}") from exc
+
+    def register_device(self, alias: str, device_id: str) -> dict:
+        if not isinstance(alias, str) or not alias.strip():
+            raise SchatError("device alias must not be empty")
+        if not isinstance(device_id, str) or len(device_id) != 32 or any(c not in "0123456789abcdefABCDEF" for c in device_id):
+            raise SchatError("device_id must be 32 hexadecimal characters")
+        alias = alias.strip()
+        with self._lock:
+            devices = self._load_devices()
+            devices[alias] = device_id.lower()
+            atomic_write_json(self._devices_path(), devices)
+            return devices
+
+    def list_devices(self) -> list[dict]:
+        with self._lock:
+            return [{"alias": alias, "device_id": device_id} for alias, device_id in sorted(self._load_devices().items())]
+
     def set_peer_address(self, selector: str, address: str | None) -> dict:
         with self._lock:
             entry = self.get_peer(selector)
@@ -269,6 +324,126 @@ class Token:
         with self._lock:
             return [e for e in self.peers.values() if e.get("group", True)]
 
+    # -- named groups ------------------------------------------------------
+
+    def _groups_path(self) -> Path:
+        return self.root / "groups.json"
+
+    def _load_groups(self) -> dict:
+        path = self._groups_path()
+        if not path.exists():
+            return {}
+        try:
+            return json.loads(path.read_text("utf-8"))
+        except json.JSONDecodeError as exc:
+            raise SchatError(f"corrupt groups file {path}: {exc}") from exc
+
+    def _save_groups(self, groups: dict) -> None:
+        atomic_write_json(self._groups_path(), groups)
+
+    def create_group(self, name: str, peer_ids: list[str] | tuple[str, ...] = ()) -> dict:
+        if not isinstance(name, str) or not name.strip():
+            raise SchatError("group name must not be empty")
+        name = name.strip()
+        with self._lock:
+            groups = self._load_groups()
+            if name in groups:
+                raise SchatError(f"group {name!r} already exists")
+            members = []
+            for peer_id in peer_ids:
+                if peer_id not in self.peers:
+                    raise PeerNotFoundError(f"peer not found: {peer_id!r}")
+                if peer_id not in members:
+                    members.append(peer_id)
+            groups[name] = {"name": name, "peer_ids": members}
+            self._save_groups(groups)
+            return groups[name]
+
+    def list_groups(self) -> list[dict]:
+        with self._lock:
+            return sorted(self._load_groups().values(), key=lambda g: g.get("name", ""))
+
+    def group_members(self, name: str) -> list[dict]:
+        with self._lock:
+            group = self._load_groups().get(name)
+            if not group:
+                raise SchatError(f"unknown group {name!r}")
+            return [self.peers[pid] for pid in group.get("peer_ids", []) if pid in self.peers]
+
+    def add_peer_to_group(self, name: str, peer_id: str) -> dict:
+        with self._lock:
+            groups = self._load_groups()
+            if name not in groups:
+                raise SchatError(f"unknown group {name!r}")
+            if peer_id not in self.peers:
+                raise PeerNotFoundError(f"peer not found: {peer_id!r}")
+            members = groups[name].setdefault("peer_ids", [])
+            if peer_id not in members:
+                members.append(peer_id)
+            self._save_groups(groups)
+            return groups[name]
+
+    def remove_peer_from_group(self, name: str, peer_id: str) -> dict:
+        with self._lock:
+            groups = self._load_groups()
+            if name not in groups:
+                raise SchatError(f"unknown group {name!r}")
+            groups[name]["peer_ids"] = [p for p in groups[name].get("peer_ids", []) if p != peer_id]
+            self._save_groups(groups)
+            return groups[name]
+
+    def delete_group(self, name: str) -> None:
+        with self._lock:
+            groups = self._load_groups()
+            groups.pop(name, None)
+            self._save_groups(groups)
+
+    # -- pool budget -------------------------------------------------------
+
+    def pool_budget(self, peer_id: str | None = None) -> dict:
+        """Per-peer remaining pool budget with low-reserve warnings."""
+        with self._lock:
+            entries = [self.peers[peer_id]] if peer_id and peer_id in self.peers else list(self.peers.values())
+            result: dict[str, dict] = {}
+            for entry in entries:
+                pools: dict[str, dict] = {}
+                warnings: list[str] = []
+                for direction in DIRECTIONS:
+                    for kind in KINDS:
+                        pool_id = entry.get(_pool_field(direction, kind))
+                        pool = self.pools.get(pool_id) if pool_id else None
+                        if pool is None:
+                            continue
+                        remaining = pool.remaining_blocks
+                        threshold = max(1, int(0.1 * pool.total_blocks))
+                        item = {
+                            "pool_id": pool_id,
+                            "direction": direction,
+                            "kind": kind,
+                            "block_size": pool.block_size,
+                            "total_blocks": pool.total_blocks,
+                            "used_blocks": pool.cursor_blocks,
+                            "remaining_blocks": remaining,
+                            "remaining_percent": round(100.0 * remaining / pool.total_blocks, 1) if pool.total_blocks else 0.0,
+                        }
+                        pools[f"{direction}_{kind}"] = item
+                        if remaining <= threshold:
+                            warnings.append(f"{direction}_{kind} pool low: {remaining}/{pool.total_blocks} blocks left")
+                result[entry["peer_id"]] = {
+                    "peer_id": entry["peer_id"],
+                    "name": entry.get("name"),
+                    "pools": pools,
+                    "warnings": warnings,
+                    "needs_renewal": bool(warnings),
+                }
+            return result
+
+    def budget(self) -> dict:
+        return self.pool_budget()
+
+    def needs_renewal(self, peer_id: str) -> bool:
+        return bool(self.pool_budget(peer_id).get(peer_id, {}).get("needs_renewal"))
+
     def remove_peer(self, peer_id: str) -> None:
         """Delete a peer entry and destroy all of its pools."""
         with self._lock:
@@ -281,6 +456,17 @@ class Token:
                     if pool_id:
                         self.revoke_pool(pool_id)
             self._save_peers()
+            try:
+                groups = self._load_groups()
+                changed = False
+                for group in groups.values():
+                    if peer_id in group.get("peer_ids", []):
+                        group["peer_ids"] = [p for p in group["peer_ids"] if p != peer_id]
+                        changed = True
+                if changed:
+                    self._save_groups(groups)
+            except Exception:
+                pass
 
     # -- pools ------------------------------------------------------------
 
@@ -375,7 +561,15 @@ class Token:
 
     # -- inbox ------------------------------------------------------------
 
-    def save_inbox_message(self, sender_id: str, msg_id: str, payload: bytes) -> Path:
+    def save_inbox_message(
+        self,
+        sender_id: str,
+        msg_id: str,
+        payload: bytes,
+        *,
+        ttl_seconds: float | None = None,
+        expires_at: str | None = None,
+    ) -> Path:
         _safe_id(msg_id, what="msg_id")
         with self._lock:
             try:
@@ -388,25 +582,44 @@ class Token:
                     "data_b64": base64.b64encode(payload).decode("ascii"),
                     "kind": "binary",
                 }
-            now = datetime.now(timezone.utc).isoformat()
-            record["received_at"] = now
-            record["ts"] = now
+            now = datetime.now(timezone.utc)
+            record["received_at"] = now.isoformat()
+            record["ts"] = record["received_at"]
+            if ttl_seconds is None and expires_at is None and self.default_inbox_ttl_seconds is not None:
+                ttl_seconds = self.default_inbox_ttl_seconds
+            if ttl_seconds is not None:
+                record["expires_at"] = (now + timedelta(seconds=float(ttl_seconds))).isoformat()
+            elif expires_at is not None:
+                record["expires_at"] = expires_at
             path = self.inbox_dir / f"{msg_id}.json"
             atomic_write_json(path, record)
             return path
 
     def list_inbox(self) -> list[dict]:
+        now = datetime.now(timezone.utc)
         records = []
         for path in sorted(self.inbox_dir.glob("*.json")):
             try:
-                records.append(json.loads(path.read_text("utf-8")))
+                record = json.loads(path.read_text("utf-8"))
             except (OSError, json.JSONDecodeError):
                 continue
+            expires = self._effective_expiry(record, self._load_meta(path.stem))
+            if expires and expires <= now:
+                continue
+            records.append(record)
         records.sort(key=lambda r: r.get("received_at", ""))
         return records
 
     def save_sent_message(
-        self, peer_id: str, msg_id: str, payload: bytes, *, kind: str = "text", path: str | None = None
+        self,
+        peer_id: str,
+        msg_id: str,
+        payload: bytes,
+        *,
+        kind: str = "text",
+        path: str | None = None,
+        ttl_seconds: float | None = None,
+        expires_at: str | None = None,
     ) -> Path:
         """Record an outgoing message in the sent log (history for the GUI)."""
         _safe_id(msg_id, what="msg_id")
@@ -423,9 +636,13 @@ class Token:
             record["kind"] = kind
             if path is not None:
                 record["path"] = path
-            now = datetime.now(timezone.utc).isoformat()
-            record["sent_at"] = now
-            record["ts"] = now
+            now = datetime.now(timezone.utc)
+            record["sent_at"] = now.isoformat()
+            record["ts"] = record["sent_at"]
+            if ttl_seconds is not None:
+                record["expires_at"] = (now + timedelta(seconds=float(ttl_seconds))).isoformat()
+            elif expires_at is not None:
+                record["expires_at"] = expires_at
             out_path = self.sent_dir / f"{msg_id}.json"
             atomic_write_json(out_path, record)
             return out_path
@@ -457,6 +674,157 @@ class Token:
             atomic_write_json(self.inbox_dir / f"{msg_id}.json", record)
             return out_path
 
+    # -- history metadata: pin, TTL, search, local delete, unread ---------
+
+    def _meta_path(self, msg_id: str) -> Path:
+        _safe_id(msg_id, what="msg_id")
+        return self.meta_dir / f"{msg_id}.json"
+
+    def _load_meta(self, msg_id: str) -> dict:
+        try:
+            return json.loads(self._meta_path(msg_id).read_text("utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def _save_meta(self, msg_id: str, meta: dict) -> None:
+        atomic_write_json(self._meta_path(msg_id), meta)
+
+    def _record_exists(self, msg_id: str) -> bool:
+        return (self.inbox_dir / f"{msg_id}.json").exists() or (self.sent_dir / f"{msg_id}.json").exists()
+
+    @staticmethod
+    def _effective_expiry(record: dict, meta: dict) -> datetime | None:
+        candidates = [_parse_iso(record.get("expires_at")), _parse_iso(meta.get("expires_at"))]
+        candidates = [c for c in candidates if c is not None]
+        return min(candidates) if candidates else None
+
+    def _is_download_path(self, value: str | None) -> bool:
+        if not value:
+            return False
+        try:
+            path = Path(value).resolve()
+            return path.is_relative_to(self.downloads_dir.resolve())
+        except (OSError, ValueError):
+            return False
+
+    def _delete_download_file(self, record: dict) -> None:
+        if record.get("kind") == "file" and self._is_download_path(record.get("path")):
+            try:
+                Path(record["path"]).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def set_message_meta(
+        self,
+        msg_id: str,
+        *,
+        pinned: bool | None = None,
+        ttl_seconds: float | None = None,
+        expires_at: str | None = None,
+    ) -> dict:
+        with self._lock:
+            if not self._record_exists(msg_id):
+                raise SchatError(f"unknown message {msg_id!r}")
+            meta = self._load_meta(msg_id)
+            if pinned is not None:
+                meta["pinned"] = bool(pinned)
+            if ttl_seconds is not None:
+                meta["expires_at"] = (datetime.now(timezone.utc) + timedelta(seconds=float(ttl_seconds))).isoformat()
+            if expires_at is not None:
+                meta["expires_at"] = expires_at
+            self._save_meta(msg_id, meta)
+            return meta
+
+    def delete_message(self, msg_id: str) -> bool:
+        """Delete a local inbox/sent record (and downloaded file, if any)."""
+        _safe_id(msg_id, what="msg_id")
+        removed = False
+        with self._lock:
+            for directory in (self.inbox_dir, self.sent_dir):
+                path = directory / f"{msg_id}.json"
+                if path.exists():
+                    try:
+                        record = json.loads(path.read_text("utf-8"))
+                    except (OSError, json.JSONDecodeError):
+                        record = {}
+                    # Only received downloads live in downloads/.  A sent-file
+                    # record's path is the user's original source file and
+                    # must never be deleted here.
+                    if directory == self.inbox_dir:
+                        self._delete_download_file(record)
+                    path.unlink(missing_ok=True)
+                    removed = True
+            try:
+                self._meta_path(msg_id).unlink(missing_ok=True)
+            except OSError:
+                pass
+        return removed
+
+    def purge_expired(self, now: datetime | None = None) -> list[str]:
+        now = now or datetime.now(timezone.utc)
+        removed: list[str] = []
+        with self._lock:
+            for directory in (self.inbox_dir, self.sent_dir):
+                for path in list(directory.glob("*.json")):
+                    try:
+                        record = json.loads(path.read_text("utf-8"))
+                    except (OSError, json.JSONDecodeError):
+                        continue
+                    expires = self._effective_expiry(record, self._load_meta(path.stem))
+                    if expires and expires <= now:
+                        if directory == self.inbox_dir:
+                            self._delete_download_file(record)
+                        path.unlink(missing_ok=True)
+                        removed.append(path.stem)
+            for msg_id in removed:
+                try:
+                    self._meta_path(msg_id).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return removed
+
+    def search_history(self, query: str, peer_id: str | None = None) -> list[dict]:
+        if not isinstance(query, str) or not query.strip():
+            raise SchatError("search query must not be empty")
+        needle = query.casefold()
+        return [
+            item
+            for item in self.conversation(peer_id)
+            if needle in str(item.get("text", "")).casefold()
+            or needle in str(item.get("path") or "").casefold()
+            or needle in str(item.get("filename") or "").casefold()
+        ]
+
+    def _read_state_path(self) -> Path:
+        return self.root / "read_state.json"
+
+    def _load_read_state(self) -> dict:
+        path = self._read_state_path()
+        if not path.exists():
+            return {}
+        try:
+            return json.loads(path.read_text("utf-8"))
+        except json.JSONDecodeError as exc:
+            raise SchatError(f"corrupt read state {path}: {exc}") from exc
+
+    def mark_peer_read(self, peer_id: str) -> None:
+        with self._lock:
+            state = self._load_read_state()
+            state[peer_id] = _iso_now()
+            atomic_write_json(self._read_state_path(), state)
+
+    def unread_counts(self) -> dict[str, int]:
+        with self._lock:
+            state = self._load_read_state()
+            counts: dict[str, int] = {}
+            for record in self.list_inbox():
+                sender = record.get("sender", "")
+                last_seen = _parse_iso(state.get(sender))
+                ts = _parse_iso(record.get("ts") or record.get("received_at"))
+                if not last_seen or (ts and ts > last_seen):
+                    counts[sender] = counts.get(sender, 0) + 1
+            return counts
+
     def conversation(self, peer_id: str | None = None) -> list[dict]:
         """Merged sent+received history, oldest first.
 
@@ -464,22 +832,35 @@ class Token:
         text, path}`` where direction is ``"in"`` or ``"out"`` relative to
         this token.  With ``peer_id`` given, only that relationship shows.
         """
+        now = datetime.now(timezone.utc)
+
+        def normalize(record: dict, direction: str, peer: str, ts: str) -> dict | None:
+            msg_id = record.get("msg_id", "")
+            meta = self._load_meta(msg_id) if msg_id else {}
+            expires = self._effective_expiry(record, meta)
+            if expires and expires <= now:
+                return None
+            return {
+                "ts": ts,
+                "direction": direction,
+                "peer_id": peer,
+                "msg_id": msg_id,
+                "kind": record.get("kind", "text"),
+                "text": record.get("text", ""),
+                "path": record.get("path"),
+                "filename": record.get("filename"),
+                "pinned": bool(meta.get("pinned", False)),
+                "expires_at": expires.isoformat() if expires else None,
+            }
+
         items: list[dict] = []
         for record in self.list_inbox():
             sender = record.get("sender", "")
             if peer_id is not None and sender != peer_id:
                 continue
-            items.append(
-                {
-                    "ts": record.get("ts") or record.get("received_at", ""),
-                    "direction": "in",
-                    "peer_id": sender,
-                    "msg_id": record.get("msg_id", ""),
-                    "kind": record.get("kind", "text"),
-                    "text": record.get("text", ""),
-                    "path": record.get("path"),
-                }
-            )
+            item = normalize(record, "in", sender, record.get("ts") or record.get("received_at", ""))
+            if item:
+                items.append(item)
         for path in sorted(self.sent_dir.glob("*.json")):
             try:
                 record = json.loads(path.read_text("utf-8"))
@@ -487,17 +868,9 @@ class Token:
                 continue
             if peer_id is not None and record.get("peer_id") != peer_id:
                 continue
-            items.append(
-                {
-                    "ts": record.get("ts") or record.get("sent_at", ""),
-                    "direction": "out",
-                    "peer_id": record.get("peer_id", ""),
-                    "msg_id": record.get("msg_id", ""),
-                    "kind": record.get("kind", "text"),
-                    "text": record.get("text", ""),
-                    "path": record.get("path"),
-                }
-            )
+            item = normalize(record, "out", record.get("peer_id", ""), record.get("ts") or record.get("sent_at", ""))
+            if item:
+                items.append(item)
         items.sort(key=lambda r: r.get("ts", ""))
         return items
 
@@ -556,6 +929,8 @@ class Token:
             return {
                 "device_id": self.device_id,
                 "name": self.name,
+                "groups": self.list_groups(),
+                "budget": self.pool_budget(),
                 "peers": [
                     {
                         "peer_id": e["peer_id"],
